@@ -1,0 +1,84 @@
+include "shader_types.fbs";
+
+namespace regfx.shader;
+
+table UniformDescription {
+  name: string;
+  location: uint32;
+  binding: uint32;
+  size: uint32;
+}
+
+table StorageBufferDescription {
+  name: string;
+  location: uint32;
+  binding: uint32;
+  size: uint32;
+}
+
+table UniformTexture {
+  name: string;
+  set: uint32;
+  binding: uint32;
+}
+
+enum StepFunction:byte {
+  PerVertex,
+  PerInstance,
+}
+
+enum InputFormat:uint32 {
+  Float,
+  Float2,
+  Float3,
+  Float4,
+  Int,
+  Int2,
+  Int3,
+  Int4,
+  UInt,
+  UInt2,
+  UInt3,
+  UInt4,
+}
+
+enum VertexBinding:byte {
+  Geometry,
+  Instance,
+}
+
+table VertexInputAttribute {
+  location: uint32;
+  format: InputFormat;
+  offset: uint32;
+  normalized: bool = false;
+  binding: VertexBinding;
+}
+
+table BundleStage {
+  stage: ShaderStage;
+  entrypoint: string; // always main for opengl shaders
+  uniforms: [UniformDescription];
+  textures: [UniformTexture];
+  storage_buffers: [StorageBufferDescription];
+  geometry_stride: uint32;
+  instance_stride: uint32;
+  attributes: [VertexInputAttribute];
+  shader: [ubyte];
+  local_size_x: uint32;
+  local_size_y: uint32;
+  local_size_z: uint32;
+}
+
+table BundleStages {
+  opengl: BundleStage;
+  opengl_es3: BundleStage;
+  d3d12: BundleStage;
+  metal_mac: BundleStage;
+  metal_ios: BundleStage;
+  metal_ios_sim: BundleStage;
+  vulkan: BundleStage;
+  // WGSL source text. Its textures sit at the binding of the combined image sampler of the
+  // other targets, their samplers at that binding + 32 (WEBGPU_SAMPLER_BINDING_OFFSET).
+  webgpu: BundleStage;
+}

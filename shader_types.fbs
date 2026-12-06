@@ -1,0 +1,7 @@
+namespace regfx.shader;
+
+enum ShaderStage:byte {
+  Vertex,
+  Fragment,
+  Compute,
+}

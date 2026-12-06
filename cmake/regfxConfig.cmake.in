@@ -1,0 +1,100 @@
+@PACKAGE_INIT@
+
+# Preserve regfx PACKAGE_PREFIX_DIR before nested find_dependency calls overwrite it
+set(_regfx_package_prefix "${PACKAGE_PREFIX_DIR}")
+set_and_check(regfx_SHADER_DIR "@PACKAGE_CMAKE_INSTALL_DATADIR@/regfx/shaders")
+# The subdirectories of regfx_SHADER_DIR, one per backend this regfx is built with:
+# regfx_SHADER_DIR/<backend>/NAME.rgsh is what Resources is asked for as "<backend>/NAME.rgsh".
+set(regfx_SHADER_BACKENDS "@REGFX_SHADER_BACKENDS@")
+
+include(CMakeFindDependencyMacro)
+
+if("@REGFX_LIB_TYPE@" STREQUAL "STATIC_LIBRARY")
+    find_dependency(FlatBuffers CONFIG)
+    find_dependency(lunasvg CONFIG)
+    find_dependency(SheenBidi CONFIG)
+    # Bundled FreeType / HarfBuzz are installed packages of their own; HarfBuzz links the
+    # `freetype` target, so FreeType goes first.
+    if(NOT @REGFX_EXTERNAL_FREETYPE@)
+        find_dependency(freetype CONFIG)
+    endif()
+    if(NOT @REGFX_EXTERNAL_HARFBUZZ@)
+        find_dependency(harfbuzz CONFIG)
+    endif()
+endif()
+if("@REGFX_ENABLE_TRACY@" AND "@REGFX_LIB_TYPE@" STREQUAL "STATIC_LIBRARY" AND NOT TARGET Tracy::TracyClient)
+    find_dependency(Tracy CONFIG)
+endif()
+if(@REGFX_EXTERNAL_FREETYPE@ AND NOT TARGET external::freetype)
+    set(regfx_FOUND FALSE)
+    set(regfx_NOT_FOUND_MESSAGE "Define external::freetype before finding this build of regfx.")
+    return()
+endif()
+if(@REGFX_EXTERNAL_HARFBUZZ@ AND NOT TARGET external::harfbuzz)
+    set(regfx_FOUND FALSE)
+    set(regfx_NOT_FOUND_MESSAGE "Define external::harfbuzz before finding this build of regfx.")
+    return()
+endif()
+if(@REGFX_GPU_VULKAN@)
+    if(NOT TARGET Vulkan::Headers AND NOT APPLE)
+        # An outer UniDeps manifest can replace our installed Vulkan-Headers
+        # package with a header_only dependency, which has no Config.cmake.
+        if(TARGET vulkanheaders::vulkanheaders)
+            add_library(Vulkan::Headers INTERFACE IMPORTED)
+            set_target_properties(Vulkan::Headers PROPERTIES
+                    INTERFACE_LINK_LIBRARIES vulkanheaders::vulkanheaders)
+        else()
+            find_dependency(VulkanHeaders CONFIG)
+        endif()
+    elseif(APPLE AND NOT TARGET Vulkan::Vulkan)
+        find_dependency(Vulkan)
+    endif()
+endif()
+if("@REGFX_GPU_WEBGPU@" AND NOT TARGET "@_regfx_webgpu_target@")
+    # The WebGPU implementation regfx was built against (cmake/webgpu.cmake).
+    if("@_regfx_webgpu_target@" STREQUAL "regfx_webgpu")
+        # Emscripten's emdawnwebgpu port: regfx::regfx_webgpu of regfxTargets.cmake.
+    elseif("@_regfx_webgpu_target@" STREQUAL "regfx::wgpu_native")
+        add_library(regfx::wgpu_native UNKNOWN IMPORTED)
+        set_target_properties(regfx::wgpu_native PROPERTIES
+                IMPORTED_LOCATION "@REGFX_WGPU_NATIVE_LIBRARY@"
+                INTERFACE_INCLUDE_DIRECTORIES "@REGFX_WGPU_NATIVE_DIR@/include")
+    elseif("@_regfx_webgpu_target@" STREQUAL "dawn::webgpu_dawn")
+        find_dependency(Dawn CONFIG)
+    else()
+        set(regfx_FOUND FALSE)
+        set(regfx_NOT_FOUND_MESSAGE "Define the WebGPU target @_regfx_webgpu_target@ before finding this build of regfx.")
+        return()
+    endif()
+endif()
+if(@REGFX_IMGUI@)
+    if(NOT TARGET imgui::imgui)
+        find_dependency(imgui CONFIG)
+    endif()
+endif()
+if(@REGFX_COMPILER@)
+    find_dependency(FlatBuffers CONFIG)
+    find_dependency(SPIRV-Tools-opt CONFIG)
+    find_dependency(spirv_cross_core CONFIG)
+    find_dependency(spirv_cross_glsl CONFIG)
+    find_dependency(spirv_cross_hlsl CONFIG)
+    find_dependency(spirv_cross_msl CONFIG)
+    if(NOT TARGET regfx::DXC)
+        find_library(regfx_DXC_LIBRARY NAMES dxcompiler
+                HINTS "${VULKAN_SDK}" "$ENV{VULKAN_SDK}" PATH_SUFFIXES lib Lib x86_64/lib)
+        if(NOT regfx_DXC_LIBRARY)
+            set(regfx_FOUND FALSE)
+            set(regfx_NOT_FOUND_MESSAGE "DirectXShaderCompiler library not found. Set regfx_DXC_LIBRARY or VULKAN_SDK.")
+            return()
+        endif()
+        add_library(regfx::DXC UNKNOWN IMPORTED)
+        set_target_properties(regfx::DXC PROPERTIES IMPORTED_LOCATION "${regfx_DXC_LIBRARY}")
+    endif()
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/regfxTargets.cmake")
+set_target_properties(regfx::regfx PROPERTIES
+        REGFX_SHADER_DIR "${regfx_SHADER_DIR}"
+        REGFX_SHADER_BACKENDS "${regfx_SHADER_BACKENDS}")
+set(PACKAGE_PREFIX_DIR "${_regfx_package_prefix}")
+check_required_components(regfx)

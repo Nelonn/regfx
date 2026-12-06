@@ -1,0 +1,46 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c3e568f..ca8ef84 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,7 +1,11 @@
+ cmake_minimum_required(VERSION 3.14)
+ project(harfbuzz)
+ 
+-message(WARN "HarfBuzz has a Meson port and tries to migrate all the other build systems to it, please consider using it as we might remove our cmake port soon.")
++# regfx: the harfbuzz target's INSTALL_INTERFACE include directory uses CMAKE_INSTALL_INCLUDEDIR,
++# which upstream only defines further down, at the install rules.
++include(GNUInstallDirs)
++
++#message(WARN "HarfBuzz has a Meson port and tries to migrate all the other build systems to it, please consider using it as we might remove our cmake port soon.")
+ 
+ set(CMAKE_CXX_STANDARD 11)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+@@ -27,6 +31,11 @@ option(HB_HAVE_FREETYPE "Enable freetype interop helpers" OFF)
+ option(HB_HAVE_GRAPHITE2 "Enable Graphite2 complementary shaper" OFF)
+ option(HB_HAVE_GLIB "Enable glib unicode functions" OFF)
+ option(HB_HAVE_ICU "Enable icu unicode functions" OFF)
++# regfx: FreeType comes as an installed CMake package; linking its `freetype` target (below)
++# keeps the exported harfbuzz target free of absolute library paths.
++if (HB_HAVE_FREETYPE AND NOT TARGET freetype)
++  find_package(freetype CONFIG REQUIRED)
++endif ()
+ if (TARGET freetype)
+   set (HB_HAVE_FREETYPE ON)
+   add_definitions(-DHAVE_FREETYPE=1)
+@@ -487,6 +496,7 @@ target_link_libraries(harfbuzz ${THIRD_PARTY_LIBS})
+ target_include_directories(harfbuzz PUBLIC
+                            "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>"
+                            "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/harfbuzz>")
++target_compile_definitions(harfbuzz PRIVATE HB_NO_PRAGMA_GCC_DIAGNOSTIC_ERROR)
+ if (HB_HAVE_FREETYPE AND TARGET freetype)
+   target_link_libraries(harfbuzz freetype)
+ endif ()
+@@ -645,7 +655,7 @@ endif ()
+ # On Windows, g-ir-scanner requires a DLL build in order for it to work
+ if (WIN32)
+   if (NOT BUILD_SHARED_LIBS)
+-    message("Building introspection files on Windows requires BUILD_SHARED_LIBS to be enabled.")
++    #message("Building introspection files on Windows requires BUILD_SHARED_LIBS to be enabled.")
+     set (HB_HAVE_INTROSPECTION OFF)
+   endif ()
+ endif ()

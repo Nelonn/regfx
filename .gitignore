@@ -1,0 +1,22 @@
+/build
+# CLion build directory
+/cmake-**
+build-wsl
+.vscode/
+.idea/
+venv/
+.venv/
+/.local.toml
+/.temp
+
+# Common
+.DS_Store
+
+# benchmark SVG (10 MB, fetched from google/forma; see tests/bench/skia_bench.cpp)
+tests/assets/paris-30k.svg
+
+# Editors and tools
+.cache/
+.vs/
+compile_commands.json
+CMakeUserPresets.json
