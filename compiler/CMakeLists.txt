@@ -20,7 +20,6 @@ find_package(spirv_cross_hlsl CONFIG REQUIRED)
 find_package(spirv_cross_msl CONFIG REQUIRED)
 
 target_link_libraries(rgshaderlib PRIVATE
-        flatbuffers::flatbuffers
         SPIRV-Tools-opt
         spirv-cross-glsl
         spirv-cross-hlsl
@@ -83,7 +82,7 @@ target_link_libraries(rgshaderlib PRIVATE
 
 add_executable(rgshader main.cpp)
 target_include_directories(rgshader PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../internal")
-target_link_libraries(rgshader PRIVATE rgshaderlib flatbuffers::flatbuffers)
+target_link_libraries(rgshader PRIVATE rgshaderlib)
 if (WIN32)
     add_custom_command(TARGET rgshader POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${DXC_DLL}" $<TARGET_FILE_DIR:rgshader>

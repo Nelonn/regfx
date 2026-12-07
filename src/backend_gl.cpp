@@ -466,9 +466,15 @@ struct GLState {
   GLint scissor[4] = {};
   bool fixed_done = false; // culling and depth test are off
   int stencil_enabled = -1;
-  const GLRenderPipeline* stencil_pipeline = nullptr;
-  uint32_t stencil_reference = 0;
-  const GLRenderPipeline* blend_pipeline = nullptr;
+  // Stencil and blend state go by value: different pipelines often ask for the same one.
+  // [0]: front faces, [1]: back faces.
+  std::array<std::optional<std::array<GLuint, 3>>, 2> stencil_func; // func, reference, read mask
+  std::array<std::optional<std::array<GLenum, 3>>, 2> stencil_ops;
+  std::array<std::optional<GLuint>, 2> stencil_write_mask;
+  int blend_enabled = -1;
+  std::optional<std::array<GLenum, 4>> blend_func;
+  std::optional<std::array<GLenum, 2>> blend_equation;
+  bool unpack_known = false; // rows of an upload are tightly packed
   GLuint program = UNKNOWN;
   GLuint vao = UNKNOWN;
   GLuint active_unit = UNKNOWN;
@@ -487,8 +493,13 @@ struct GLState {
     scissor_known = false;
     fixed_done = false;
     stencil_enabled = -1;
-    stencil_pipeline = nullptr;
-    blend_pipeline = nullptr;
+    stencil_func.fill(std::nullopt);
+    stencil_ops.fill(std::nullopt);
+    stencil_write_mask.fill(std::nullopt);
+    blend_enabled = -1;
+    blend_func.reset();
+    blend_equation.reset();
+    unpack_known = false;
     program = UNKNOWN;
     vao = UNKNOWN;
     active_unit = UNKNOWN;
@@ -521,6 +532,55 @@ struct GLState {
     } else {
       gl.Disable(GL_STENCIL_TEST);
     }
+  }
+
+  void setStencilFace(const GLProcTable& gl, size_t face, const std::array<GLuint, 3>& func,
+                      const std::array<GLenum, 3>& ops, GLuint write_mask) {
+    const GLenum gl_face = face == 0 ? GL_FRONT : GL_BACK;
+    if (stencil_func[face] != func) {
+      stencil_func[face] = func;
+      gl.StencilFuncSeparate(gl_face, func[0], static_cast<GLint>(func[1]), func[2]);
+    }
+    if (stencil_ops[face] != ops) {
+      stencil_ops[face] = ops;
+      gl.StencilOpSeparate(gl_face, ops[0], ops[1], ops[2]);
+    }
+    if (stencil_write_mask[face] != write_mask) {
+      stencil_write_mask[face] = write_mask;
+      gl.StencilMaskSeparate(gl_face, write_mask);
+    }
+  }
+
+  void setBlendEnabled(const GLProcTable& gl, bool enabled) {
+    if (blend_enabled == static_cast<int>(enabled)) return;
+    blend_enabled = static_cast<int>(enabled);
+    if (enabled) {
+      gl.Enable(GL_BLEND);
+    } else {
+      gl.Disable(GL_BLEND);
+    }
+  }
+
+  void setBlend(const GLProcTable& gl, const std::array<GLenum, 4>& func, const std::array<GLenum, 2>& equation) {
+    if (blend_func != func) {
+      blend_func = func;
+      gl.BlendFuncSeparate(func[0], func[1], func[2], func[3]);
+    }
+    if (blend_equation != equation) {
+      blend_equation = equation;
+      gl.BlendEquationSeparate(equation[0], equation[1]);
+    }
+  }
+
+  /// Binds `texture` to whichever unit is active, for an upload.
+  void bindTextureForUpload(const GLProcTable& gl, GLuint texture) {
+    if (active_unit >= UNITS) { // unknown, or a unit past the cache that a draw left active
+      active_unit = 0;
+      gl.ActiveTexture(GL_TEXTURE0);
+    }
+    if (unit_texture[active_unit] == texture) return;
+    unit_texture[active_unit] = texture;
+    gl.BindTexture(GL_TEXTURE_2D, texture);
   }
 };
 
@@ -562,8 +622,10 @@ public:
   GLFormat gl_fmt;
   TextureDesc desc;
   Ownership ownership = Ownership::Borrowed;
-  // The stencil renderbuffer this framebuffer was given, and when: an attachment stays with
-  // the framebuffer. Once per submit, in case the framebuffer is the application's.
+  // The framebuffer was made here and the application has no name for it, so what it was
+  // given stays. A wrapped one is told again every submit.
+  bool private_framebuffer = false;
+  // The stencil renderbuffer this framebuffer was given, and when.
   mutable GLuint attached_stencil = 0;
   mutable uint64_t attached_generation = ~uint64_t(0);
   mutable uint64_t attached_submit = 0;
@@ -1039,7 +1101,7 @@ public:
 static void attachGLStencil(const GLProcTable& gl, GLState& state, const GLTexture& color, const GLTexture* stencil) {
   if (color.gl_framebuffer == 0 || !stencil || !stencil->gl_renderbuffer) return;
   if (color.attached_stencil == stencil->gl_renderbuffer && color.attached_generation == state.generation &&
-      color.attached_submit == state.submit) {
+      (color.private_framebuffer || color.attached_submit == state.submit)) {
     return;
   }
   color.attached_stencil = stencil->gl_renderbuffer;
@@ -1059,7 +1121,8 @@ static void setGLColor1(const GLProcTable& gl, GLState& state, const GLTexture& 
   }
   const GLuint name = color1 ? color1->gl_texture : 0;
   const int count = (color1 && draw_color1) ? 2 : 1;
-  const bool known = color.color1_generation == state.generation && color.color1_submit == state.submit;
+  const bool known = color.color1_generation == state.generation &&
+                     (color.private_framebuffer || color.color1_submit == state.submit);
   if (!known || color.attached_color1 != name) {
     gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, name, 0);
     color.attached_color1 = name;
@@ -1130,8 +1193,10 @@ struct GLClearCommand : GLCommand {
       bool can_clear_stencil = (color_attachment->gl_framebuffer == 0) || (stencil_attachment && stencil_attachment->gl_renderbuffer);
       if (can_clear_stencil) {
         // glClear obeys the stencil write mask a pipeline (or the application) left behind.
-        gl.StencilMaskSeparate(GL_FRONT_AND_BACK, 0xFF);
-        state.stencil_pipeline = nullptr;
+        if (state.stencil_write_mask[0] != 0xFFu || state.stencil_write_mask[1] != 0xFFu) {
+          state.stencil_write_mask.fill(0xFFu);
+          gl.StencilMaskSeparate(GL_FRONT_AND_BACK, 0xFF);
+        }
         gl.ClearStencil(clear_stencil);
         clear_mask |= GL_STENCIL_BUFFER_BIT;
       }
@@ -1233,15 +1298,15 @@ struct GLDrawCommand : GLCommand {
 
     const bool stencil = pipeline->stencil_desc.enabled && stencil_attachment && stencil_attachment->gl_renderbuffer;
     state.setStencilEnabled(gl, stencil);
-    if (stencil && (state.stencil_pipeline != pipeline.get() || state.stencil_reference != stencil_reference)) {
-      state.stencil_pipeline = pipeline.get();
-      state.stencil_reference = stencil_reference;
-      gl.StencilFuncSeparate(GL_FRONT, toGLCompareFunc(pipeline->stencil_desc.front.compare_func), static_cast<GLint>(stencil_reference), pipeline->stencil_desc.front.read_mask);
-      gl.StencilOpSeparate(GL_FRONT, toGLStencilOp(pipeline->stencil_desc.front.stencil_fail_op), toGLStencilOp(pipeline->stencil_desc.front.depth_fail_op), toGLStencilOp(pipeline->stencil_desc.front.pass_op));
-      gl.StencilMaskSeparate(GL_FRONT, pipeline->stencil_desc.front.write_mask);
-      gl.StencilFuncSeparate(GL_BACK, toGLCompareFunc(pipeline->stencil_desc.back.compare_func), static_cast<GLint>(stencil_reference), pipeline->stencil_desc.back.read_mask);
-      gl.StencilOpSeparate(GL_BACK, toGLStencilOp(pipeline->stencil_desc.back.stencil_fail_op), toGLStencilOp(pipeline->stencil_desc.back.depth_fail_op), toGLStencilOp(pipeline->stencil_desc.back.pass_op));
-      gl.StencilMaskSeparate(GL_BACK, pipeline->stencil_desc.back.write_mask);
+    if (stencil) {
+      const auto set_face = [&](size_t face, const auto& desc) {
+        state.setStencilFace(gl, face,
+                             {toGLCompareFunc(desc.compare_func), stencil_reference, static_cast<GLuint>(desc.read_mask)},
+                             {toGLStencilOp(desc.stencil_fail_op), toGLStencilOp(desc.depth_fail_op), toGLStencilOp(desc.pass_op)},
+                             static_cast<GLuint>(desc.write_mask));
+      };
+      set_face(0, pipeline->stencil_desc.front);
+      set_face(1, pipeline->stencil_desc.back);
     }
 
     const GLRenderProgram& program = *pipeline->program;
@@ -1311,23 +1376,10 @@ struct GLDrawCommand : GLCommand {
     }
     program.bindVAO(gl, state, vertex_buffer, instance_buffer, gl_index_buf);
 
-    if (state.blend_pipeline != pipeline.get()) {
-      state.blend_pipeline = pipeline.get();
-      if (pipeline->blending_enabled) {
-        gl.Enable(GL_BLEND);
-        gl.BlendFuncSeparate(
-            pipeline->sfactor_rgb,
-            pipeline->dfactor_rgb,
-            pipeline->sfactor_alpha,
-            pipeline->dfactor_alpha
-        );
-        gl.BlendEquationSeparate(
-            pipeline->mode_rgb,
-            pipeline->mode_alpha
-        );
-      } else {
-        gl.Disable(GL_BLEND);
-      }
+    state.setBlendEnabled(gl, pipeline->blending_enabled);
+    if (pipeline->blending_enabled) {
+      state.setBlend(gl, {pipeline->sfactor_rgb, pipeline->dfactor_rgb, pipeline->sfactor_alpha, pipeline->dfactor_alpha},
+                     {pipeline->mode_rgb, pipeline->mode_alpha});
     }
 
     if (index_type == IndexType::None) {
@@ -1499,7 +1551,6 @@ struct GLBlitCopyBufferToTextureCommand : GLCommand {
   ~GLBlitCopyBufferToTextureCommand() override = default;
 
   void execute(const GLProcTable& gl, GLState& state) const override {
-    state.forget(); // what follows goes around it
     auto* src_buf = DynamicCast<GLBuffer>(src.buffer.get());
     RG_CHECK(src_buf);
     RG_CHECK(dst && dst->gl_texture && "Destination texture is invalid");
@@ -1535,10 +1586,12 @@ struct GLBlitCopyBufferToTextureCommand : GLCommand {
       data = swapped.data();
     }
 
-    gl.BindTexture(GL_TEXTURE_2D, dst->gl_texture);
-
-    gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    gl.PixelStorei(GL_UNPACK_ROW_LENGTH, stride / bytes_per_pixel);
+    state.bindTextureForUpload(gl, dst->gl_texture);
+    if (!state.unpack_known) {
+      state.unpack_known = true;
+      gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+      gl.PixelStorei(GL_UNPACK_ROW_LENGTH, 0); // a row is as long as the copy is wide
+    }
 
     gl.TexSubImage2D(GL_TEXTURE_2D,
                      static_cast<GLint>(level),
@@ -1549,9 +1602,6 @@ struct GLBlitCopyBufferToTextureCommand : GLCommand {
                      dst->gl_fmt.format,
                      dst->gl_fmt.type,
                      data);
-
-    gl.PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    gl.BindTexture(GL_TEXTURE_2D, 0);
   }
 };
 
@@ -2287,6 +2337,7 @@ auto GLDevice::createTexture(TextureDesc desc) -> Arc<Texture> {
 
   texture->gl_texture = gl_texture;
   texture->gl_framebuffer = gl_framebuffer;
+  texture->private_framebuffer = gl_framebuffer != 0;
 
   gl.BindTexture(GL_TEXTURE_2D, 0);
 

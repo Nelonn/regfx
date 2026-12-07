@@ -477,6 +477,7 @@ auto ImagePrivate::buildLevels(uint32_t max_levels) const -> std::vector<ImageLe
 }
 
 auto ImagePrivate::prepare(ContextPrivate* context, const Arc<Image>& self) -> Arc<Texture> {
+  if (shared->ready.load(std::memory_order_acquire)) return shared->texture;
   std::lock_guard lock(shared->mutex);
   if (!shared->texture) {
     if (gpu_format == PixelFormat::Unknown) return nullptr;
@@ -589,6 +590,7 @@ auto ImagePrivate::upload(ContextPrivate* context, BlitPassEncoder* blit) -> boo
                                    shared->texture, l, levels[l].size);
   }
   shared->uploaded = true;
+  shared->ready.store(true, std::memory_order_release);
   if (!options.retain_pixels) {
     shared->source.clear();
     shared->source.shrink_to_fit();

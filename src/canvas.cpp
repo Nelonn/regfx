@@ -1,5 +1,7 @@
 #include "trace.hpp"
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <optional>
@@ -369,6 +371,16 @@ public:
     pass->bindTexture(binding, texture);
   }
 
+  /// A texture and the sampler it is read with. Sampler bindings persist across draws like the
+  /// rest, and programs share binding numbers (the clip mask of sdf_color is binding 2, the
+  /// picture of image and sdf_texture is binding 2 too), so a texture bound without its sampler
+  /// is read with whatever sampler the draw before left at that binding: a clip mask after a
+  /// picture drawn with Nearest was sampled with Nearest.
+  void bindTexture(uint8_t binding, const Arc<Texture>& texture, const Arc<Sampler>& sampler) {
+    bindTexture(binding, texture);
+    bindSampler(binding, sampler);
+  }
+
   void bindSampler(uint8_t binding, const Arc<Sampler>& sampler) {
     if (binding < SLOTS) {
       if (samplers[binding] == sampler.get() && sampler) return;
@@ -470,7 +482,7 @@ struct SdfBorderContents {
         .color_desc = color_desc,
         .primitive_mode = PrimitiveMode::Triangle,
     }));
-    render_pass.bindTexture(sdf_border::s_mask, s_mask ? s_mask : context->getDummyTexture());
+    render_pass.bindTexture(sdf_border::s_mask, s_mask ? s_mask : context->getDummyTexture(), context->getSampler(FilterMode::Linear));
     render_pass.bindSampler(sdf_border::s_lut, context->getSampler(FilterMode::Linear));
     render_pass.bindTexture(sdf_border::s_lut, s_lut ? s_lut : context->getDummyTexture());
     render_pass.bindUniform(sdf_border::Vertex_UBO, uniforms.vertex(withRt(vertex_ubo, rt_matrix)));
@@ -498,8 +510,8 @@ void FontAlphaContents::render(ContextPrivate* context, PassBinder& render_pass,
       .primitive_mode = PrimitiveMode::Triangle,
   }));
 
-  render_pass.bindTexture(font_alpha::s_texture, this->s_texture);
-  render_pass.bindTexture(font_alpha::s_mask, this->s_mask ? this->s_mask : context->getDummyTexture());
+  render_pass.bindTexture(font_alpha::s_texture, this->s_texture, context->getSampler(FilterMode::Linear));
+  render_pass.bindTexture(font_alpha::s_mask, this->s_mask ? this->s_mask : context->getDummyTexture(), context->getSampler(FilterMode::Linear));
   // The vertex stage precomputes the per-glyph part of the text coverage correction.
   font_alpha::VertexUBO vertex = withRt(this->vertex_ubo, rt_matrix);
   vertex.u_textParams = {this->fragment_ubo.u_textContrast, this->fragment_ubo.u_fillMode == 0 ? 1.0f : 0.0f, 0.0f, 0.0f};
@@ -516,7 +528,7 @@ void SdfColorContents::render(ContextPrivate* context, PassBinder& render_pass, 
       .primitive_mode = PrimitiveMode::Triangle,
   }));
 
-  render_pass.bindTexture(sdf_color::s_mask, this->s_mask ? this->s_mask : context->getDummyTexture());
+  render_pass.bindTexture(sdf_color::s_mask, this->s_mask ? this->s_mask : context->getDummyTexture(), context->getSampler(FilterMode::Linear));
   render_pass.bindSampler(sdf_color::s_lut, context->getSampler(FilterMode::Linear));
   render_pass.bindTexture(sdf_color::s_lut, this->s_lut ? this->s_lut : context->getDummyTexture());
   render_pass.bindUniform(sdf_color::Vertex_UBO, uniforms.vertex(withRt(this->vertex_ubo, rt_matrix)));
@@ -532,16 +544,55 @@ void SdfTextureContents::render(ContextPrivate* context, PassBinder& render_pass
       .primitive_mode = PrimitiveMode::Triangle,
   }));
 
-  render_pass.bindTexture(sdf_texture::s_texture, this->s_texture);
-  if (this->s_sampler) {
-    render_pass.bindSampler(sdf_texture::s_texture, this->s_sampler);
-  }
-  render_pass.bindTexture(sdf_texture::s_mask, this->s_mask ? this->s_mask : context->getDummyTexture());
+  render_pass.bindTexture(sdf_texture::s_texture, this->s_texture, this->s_sampler ? this->s_sampler : context->getSampler(FilterMode::Linear));
+  render_pass.bindTexture(sdf_texture::s_mask, this->s_mask ? this->s_mask : context->getDummyTexture(), context->getSampler(FilterMode::Linear));
   render_pass.bindUniform(sdf_texture::Vertex_UBO, uniforms.vertex(withRt(this->vertex_ubo, rt_matrix)));
   render_pass.bindUniform(sdf_texture::Fragment_UBO, uniforms.fragment(this->fragment_ubo));
 
   drawInstances(render_pass, vertex_buffer, instances, uploaded);
 }
+
+/// The end of image::FragmentUBO: the conversion of the picture's colours and its colour
+/// filter. Most of the block (448 of its 512 bytes), and the same for picture after picture
+/// (nearly always: none), so a command points at one instead of holding it - see
+/// CanvasPrivate::imageColorUniforms.
+struct ImageColorUniforms {
+  ColorXformGpu u_xform;
+  ColorFilterGpu u_cf;
+};
+
+/// No conversion and no filter: what image contents made outside a recording point at (the
+/// reduced copies, see CanvasPrivate::ImageReduction).
+inline constexpr ImageColorUniforms NO_IMAGE_COLOR_UNIFORMS = {};
+
+/// image::FragmentUBO as a command holds it: its start, and where its end is.
+struct ImageUniforms {
+  int32_t u_flags = 0;
+  int32_t u_blendMode = 0;
+  float u_lodBias = 0.0f;
+  float u_ditherScale = 0.0f;
+  vec4 u_texSize = {};
+  vec4 u_cubic = {};
+  vec4 u_dstXform = {};
+  const ImageColorUniforms* color = &NO_IMAGE_COLOR_UNIFORMS; // never null
+
+  static constexpr size_t HEAD = offsetof(image::FragmentUBO, u_xform);
+
+  void setHead(const image::FragmentUBO& block) { memcpy(static_cast<void*>(this), &block, HEAD); }
+  auto whole() const -> image::FragmentUBO {
+    image::FragmentUBO block;
+    memcpy(static_cast<void*>(&block), this, HEAD);
+    memcpy(static_cast<void*>(&block.u_xform), color, sizeof(ImageColorUniforms));
+    return block;
+  }
+  auto operator==(const ImageUniforms& other) const -> bool {
+    return memcmp(this, &other, HEAD) == 0 && (color == other.color || memcmp(color, other.color, sizeof(ImageColorUniforms)) == 0);
+  }
+};
+static_assert(offsetof(ImageUniforms, color) == ImageUniforms::HEAD && sizeof(image::FragmentUBO) == ImageUniforms::HEAD + sizeof(ImageColorUniforms));
+static_assert(offsetof(ImageColorUniforms, u_cf) == offsetof(image::FragmentUBO, u_cf) - ImageUniforms::HEAD);
+// Compared and copied as bytes: none of them are padding.
+static_assert(std::is_trivially_copyable_v<image::FragmentUBO> && sizeof(ImageColorUniforms) == 7 * sizeof(vec4) + 4 * sizeof(int32_t) + 20 * sizeof(vec4));
 
 /// Textured quad: images, layer composites, backdrops, dst-read (advanced blend) composites.
 struct ImageContents {
@@ -552,7 +603,7 @@ struct ImageContents {
   Arc<Texture> s_mask; // optional
   Arc<Texture> s_dst;  // optional, IMG_DST_READ
   image::VertexUBO vertex_ubo = {};
-  image::FragmentUBO fragment_ubo = {};
+  ImageUniforms fragment_ubo;
 
   void render(ContextPrivate* context, PassBinder& render_pass, const vec4& rt_matrix, const ColorAttachmentDesc& color_desc, UniformWriter& uniforms, TransientBuffer& vertex_buffer, std::span<const Instance> instances, const BufferView& uploaded) const {
     render_pass.setPipeline(context->getPipelineCache().getPipeline(RenderPipelineDesc {
@@ -562,11 +613,11 @@ struct ImageContents {
     }));
     render_pass.bindTexture(image::s_texture, s_texture);
     render_pass.bindSampler(image::s_texture, s_sampler ? s_sampler : context->getSampler(FilterMode::Linear));
-    render_pass.bindTexture(image::s_mask, s_mask ? s_mask : context->getDummyTexture());
+    render_pass.bindTexture(image::s_mask, s_mask ? s_mask : context->getDummyTexture(), context->getSampler(FilterMode::Linear));
     render_pass.bindTexture(image::s_dst, s_dst ? s_dst : context->getDummyTexture());
     render_pass.bindSampler(image::s_dst, context->getSampler(FilterMode::Nearest));
     render_pass.bindUniform(image::Vertex_UBO, uniforms.vertex(withRt(vertex_ubo, rt_matrix)));
-    render_pass.bindUniform(image::Fragment_UBO, uniforms.fragment(fragment_ubo));
+    render_pass.bindUniform(image::Fragment_UBO, uniforms.fragment(fragment_ubo.whole()));
     drawInstances(render_pass, vertex_buffer, instances, uploaded);
   }
 };
@@ -585,7 +636,7 @@ struct ShadowContents {
         .color_desc = color_desc,
         .primitive_mode = PrimitiveMode::Triangle,
     }));
-    render_pass.bindTexture(shadow::s_mask, s_mask ? s_mask : context->getDummyTexture());
+    render_pass.bindTexture(shadow::s_mask, s_mask ? s_mask : context->getDummyTexture(), context->getSampler(FilterMode::Linear));
     render_pass.bindUniform(shadow::Vertex_UBO, uniforms.vertex(withRt(vertex_ubo, rt_matrix)));
     render_pass.bindUniform(shadow::Fragment_UBO, uniforms.fragment(fragment_ubo));
     drawInstances(render_pass, vertex_buffer, instances, uploaded);
@@ -626,7 +677,7 @@ struct PathContents {
     }));
     render_pass.bindSampler(path::s_segments, context->getSampler(FilterMode::Nearest));
     render_pass.bindTexture(path::s_segments, s_segments);
-    render_pass.bindTexture(path::s_mask, s_mask ? s_mask : context->getDummyTexture());
+    render_pass.bindTexture(path::s_mask, s_mask ? s_mask : context->getDummyTexture(), context->getSampler(FilterMode::Linear));
     render_pass.bindSampler(path::s_texture, s_sampler ? s_sampler : context->getSampler(FilterMode::Linear));
     render_pass.bindTexture(path::s_texture, s_texture ? s_texture : context->getDummyTexture());
     render_pass.bindUniform(path::Vertex_UBO, uniforms.vertex(withRt(vertex_ubo, rt_matrix)));
@@ -667,12 +718,14 @@ struct DrawCommand {
   BoundingBox clip_bounds;
   Scissor scissor;
   ClipSpan clip;
-  /// The batch the command went into (buildBatches).
-  uint32_t batch = 0;
   /// The command writes every pixel its quad reaches, covered or not (a Src fill without
   /// blending, see drawReplacingRect): its scissor is part of its shape, and a batch may not
   /// draw it under any other.
   bool exact_scissor = false;
+  /// More than 0 for an upright rect: how far inside its bounds the pixels it can change
+  /// end (see writeReach). Its bounds are those of the rect and two pixels more; a rounded
+  /// one reaches a pixel past its sides.
+  float reach_inset = 0.0f;
   CommandInstance instance;
   /// Composite of a filtered layer: the texture and uv are only known once the filter graph
   /// has run, so they are patched in at encode time (see resolveDeferredComposite).
@@ -719,11 +772,31 @@ auto visitContents(COMMAND& cmd, F&& f) -> decltype(auto) {
 
 /// A batch owns nothing: it draws with the contents and the clip of the command that opened
 /// it, and its instances are a range of CanvasPrivate::batch_instances.
+/// A rect of whole device pixels: [x0, x1) x [y0, y1).
+struct PixelRect {
+  int32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+
+  auto empty() const -> bool {
+    return x1 <= x0 || y1 <= y0;
+  }
+  auto contains(const PixelRect& o) const -> bool {
+    return x0 <= o.x0 && y0 <= o.y0 && x1 >= o.x1 && y1 >= o.y1;
+  }
+  auto intersect(const PixelRect& o) const -> PixelRect {
+    return {std::max(x0, o.x0), std::max(y0, o.y0), std::min(x1, o.x1), std::min(y1, o.y1)};
+  }
+  /// The smallest rect that holds both.
+  auto join(const PixelRect& o) const -> PixelRect {
+    return {std::min(x0, o.x0), std::min(y0, o.y0), std::max(x1, o.x1), std::max(y1, o.y1)};
+  }
+};
+
 struct CommandBatch {
   CommandType type = CommandType::FontAlpha;
   BlendMode blend_mode = BlendMode::SrcOver;
   BoundingBox clip_bounds;
-  BoundingBox bounds;
+  /// The pixels its commands can change, were there no scissor (writeReach).
+  PixelRect reach;
   Scissor scissor;
   const DrawCommand* proto = nullptr;
   uint32_t data_first = 0;
@@ -734,104 +807,369 @@ struct CommandBatch {
   BufferView uploaded;
 };
 
+/// What has been drawn where, for buildBatches: for a rect of pixels, the highest `order` of
+/// the draws that share a pixel with it.
+///
+/// The surface is cut into cells. A cell knows the draws that reach into it by their rects, so
+/// two draws in one cell that do not touch are not taken for an overlap (the slots of an
+/// inventory, the rows of a list, the glyphs of two lines). A draw that covers the whole cell
+/// needs no rect: it raises the `floor` of the cell, the order everything in it is above.
+///
+/// What it costs is kept near that of a number per cell, which is all most cells need:
+/// - The floor and the highest order of a cell are two plain arrays. A cell where nothing is
+///   above the floor - empty, covered, or below what the draw has met already - is a load
+///   and a comparison, and the cells a large draw covers are a run of them.
+/// - The rects of a cell are one cache line, compared with a rect as a whole (see atLeast),
+///   and only looked at where something is above the floor.
+/// - A cell where draws lie across each other (more than a badge on a corner does), or that
+///   holds more than MOST_RECTS, is `crowded`: from there on it is a floor and no more. That
+///   is a heap of overlapping draws, where telling them apart costs more than it finds; it
+///   errs on the side of an overlap. So does a segment whose draws share no batches (`coarse`).
+/// - A draw that lies in the one before it, or covers it, does not get to the cells at all
+///   (see highestOrder and add): every draw but the first of a widget drawn back to front.
+/// Nothing is allocated once a surface of the size has been seen, and a reset clears the rows
+/// that were drawn into.
 struct BatchGrid {
   static constexpr uint32_t DEFAULT_CELL_SIZE = 32;
+  static constexpr uint32_t MAX_CELL_SIZE = 1u << 14;
   static constexpr uint32_t MAX_CELLS = 512 * 512;
+  static constexpr uint32_t MOST_RECTS = 8;
+  static constexpr int32_t ACROSS = 3;      // units two rects share each way, to lie across each other
+  static constexpr uint8_t MOST_ACROSS = 2; // draws of a cell that may, before it is crowded
 
-  std::vector<uint32_t> cells;
+  /// The rects of a cell: the parts of the draws inside it, from the corner of the cell, in
+  /// `unit` pixels (one, unless the cells are larger than seven bits count: then rounded
+  /// out). Each side of all eight is one 64 bit word, a byte a rect, so that a rect is
+  /// compared with all of them in a few instructions and no branch. One that is not in use
+  /// is empty (x0 = MOST_UNITS, x1 = 0): it meets no rect, and any rect holds it.
+  struct alignas(64) Block {
+    uint64_t x0, y0, x1, y1;
+    uint32_t order[MOST_RECTS];
+  };
+  static_assert(sizeof(Block) == 64 && MOST_RECTS == 8);
+  static constexpr uint32_t MOST_UNITS = 127; // a side of a cell, in units
+  static constexpr uint64_t HIGH_BITS = 0x8080808080808080ull;
+  static constexpr uint64_t EVERY_BYTE = 0x0101010101010101ull;
+
+  /// The high bit of every byte of `a` that is at least the same byte of `b`; all bytes are
+  /// MOST_UNITS at most, so a byte with its high bit set never borrows from the next.
+  static auto atLeast(uint64_t a, uint64_t b) -> uint64_t {
+    return ((a | HIGH_BITS) - b) & HIGH_BITS;
+  }
+
+  std::vector<uint32_t> floors; // a cell: everything in it is above this
+  std::vector<uint32_t> tops;   // a cell: the highest order in it; its rects count if above the floor
+  std::vector<uint8_t> crowded; // a cell: its draws that lie across another; at MOST_ACROSS it is a floor and no more
+  std::unique_ptr<Block[]> blocks;
+  size_t blocks_size = 0;
   uint32_t cols = 0;
   uint32_t rows = 0;
-  uint16_t frame_id = 0;
-  uint32_t cell_size = DEFAULT_CELL_SIZE;
-  uint32_t cell_shift = 5; // log2(cell_size) when it is a power of two, else 0 (see setCellSize)
+  int32_t width = 0;
+  int32_t height = 0;
+  int32_t used_r0 = 0, used_r1 = -1; // the rows drawn into since the reset
+  /// Every cell is taken for crowded from here on (see buildBatches: set while the draws
+  /// of a segment have nothing to share a batch with, and there is nothing to sort out).
+  bool coarse = false;
+  /// The draw put down last, which is not in the cells yet (see add).
+  PixelRect last;
+  uint32_t last_order = 0;                // 0: none
+  uint32_t cell_size = DEFAULT_CELL_SIZE; // as asked for (setCellSize)
+  int32_t size = DEFAULT_CELL_SIZE;       // as used: doubled until a surface is MAX_CELLS at most
+  int32_t size_shift = 5;                 // its log2 when it is a power of two, or -1
+  int32_t unit_shift = 0;                 // log2 of the pixels a unit is
+  uint32_t units = DEFAULT_CELL_SIZE;     // the side of a cell, in units
 
-  void setCellSize(uint32_t size) {
-    if (size < 1) {
-      size = 1;
-    }
-    cell_size = size;
-    cell_shift = 0;
-    uint32_t v = size;
-    while (v > 1) {
-      v >>= 1;
-      cell_shift++;
-    }
-    if ((1u << cell_shift) != size) {
-      cell_shift = 0;
-    }
+  void setCellSize(uint32_t asked) {
+    cell_size = std::clamp<uint32_t>(asked, 1, MAX_CELL_SIZE);
   }
 
   void reset(uint32_t surface_w, uint32_t surface_h) {
-    cols = (surface_w + cell_size - 1) / cell_size;
-    rows = (surface_h + cell_size - 1) / cell_size;
-    uint32_t total = cols * rows;
-    if (total > MAX_CELLS) {
-      total = MAX_CELLS;
-      cols = std::min(cols, static_cast<uint32_t>(512));
-      rows = std::min(rows, static_cast<uint32_t>(512));
+    uint64_t s = cell_size;
+    while (((surface_w + s - 1) / s) * ((surface_h + s - 1) / s) > MAX_CELLS) {
+      s *= 2;
     }
-    cells.resize(total);
-    frame_id++;
-    if (frame_id == 0) {
-      frame_id = 1;
-      std::memset(cells.data(), 0, total * sizeof(uint32_t));
+    size = static_cast<int32_t>(s);
+    size_shift = std::has_single_bit(s) ? std::countr_zero(s) : -1;
+    unit_shift = 0;
+    // (rounded up: the far side of a rect in a cell is)
+    while (((s + (uint64_t {1} << unit_shift) - 1) >> unit_shift) > MOST_UNITS) {
+      unit_shift++;
     }
+    units = static_cast<uint32_t>((s + (uint64_t {1} << unit_shift) - 1) >> unit_shift);
+    const uint32_t new_cols = static_cast<uint32_t>((surface_w + s - 1) / s);
+    const uint32_t new_rows = static_cast<uint32_t>((surface_h + s - 1) / s);
+    width = static_cast<int32_t>(surface_w);
+    height = static_cast<int32_t>(surface_h);
+    if (new_cols != cols || new_rows != rows) {
+      cols = new_cols;
+      rows = new_rows;
+      const size_t count = static_cast<size_t>(cols) * rows;
+      floors.assign(count, 0);
+      tops.assign(count, 0);
+      crowded.assign(count, 0);
+      if (count > blocks_size) {
+        // Not filled: a block is set up when the first rect of its cell is put down.
+        blocks = std::make_unique_for_overwrite<Block[]>(count);
+        blocks_size = count;
+      }
+    } else if (used_r1 >= used_r0) {
+      const auto first = static_cast<ptrdiff_t>(static_cast<size_t>(used_r0) * cols);
+      const auto end = static_cast<ptrdiff_t>(static_cast<size_t>(used_r1 + 1) * cols);
+      std::fill(floors.begin() + first, floors.begin() + end, 0u);
+      std::fill(tops.begin() + first, tops.begin() + end, 0u);
+      std::fill(crowded.begin() + first, crowded.begin() + end, uint8_t {0});
+    }
+    used_r0 = static_cast<int32_t>(rows);
+    used_r1 = -1;
+    last_order = 0;
+    coarse = false;
   }
 
-  auto cellX(float x) const -> uint32_t {
-    int32_t ix = static_cast<int32_t>(x);
-    if (ix < 0) return 0;
-    uint32_t c = cell_shift ? (static_cast<uint32_t>(ix) >> cell_shift) : (static_cast<uint32_t>(ix) / cell_size);
-    return c < cols ? c : (cols > 0 ? cols - 1 : 0);
-  }
-
-  auto cellY(float y) const -> uint32_t {
-    int32_t iy = static_cast<int32_t>(y);
-    if (iy < 0) return 0;
-    uint32_t r = cell_shift ? (static_cast<uint32_t>(iy) >> cell_shift) : (static_cast<uint32_t>(iy) / cell_size);
-    return r < rows ? r : (rows > 0 ? rows - 1 : 0);
-  }
-
-  auto getMaxLayer(const BoundingBox& bounds) const -> uint16_t {
+  /// The highest order of the draws put down so far that share a pixel with `rect` (or of
+  /// a draw the grid cannot tell apart from one); 0 if there is none.
+  ///
+  /// A draw inside the last one is above it and needs no look at the cells: nothing it
+  /// shares a pixel with is above the last draw, which shares that pixel too.
+  auto highestOrder(PixelRect rect) const -> uint32_t {
     if (cols == 0 || rows == 0) return 0;
-    uint32_t c0 = cellX(bounds.min.x);
-    uint32_t r0 = cellY(bounds.min.y);
-    uint32_t c1 = cellX(bounds.max.x);
-    uint32_t r1 = cellY(bounds.max.y);
-    uint16_t max_layer = 0;
-    for (uint32_t r = r0; r <= r1; ++r) {
-      uint32_t row_offset = r * cols;
-      for (uint32_t c = c0; c <= c1; ++c) {
-        uint32_t cell = cells[row_offset + c];
-        uint16_t cell_frame = static_cast<uint16_t>(cell >> 16);
-        if (cell_frame == frame_id) {
-          uint16_t layer = static_cast<uint16_t>(cell & 0xFFFF);
-          if (layer > max_layer) {
-            max_layer = layer;
+    const PixelRect r = onSurface(rect);
+    uint32_t best = 0;
+    if (last_order != 0) {
+      if (last.contains(r)) return last_order;
+      // (As the cells would see it: in units, where two rects a pixel apart may meet.)
+      const int32_t more = 2 * ((1 << unit_shift) - 1);
+      if (r.x0 - more < last.x1 && last.x0 < r.x1 + more && r.y0 - more < last.y1 && last.y0 < r.y1 + more) {
+        best = last_order;
+      }
+    }
+    const Cells cells(*this, r);
+    if (!cells.covers()) {
+      for (int32_t row = cells.r0; row <= cells.r1; ++row) {
+        for (size_t cell = static_cast<size_t>(row) * cols + static_cast<size_t>(cells.c0), end = cell + static_cast<size_t>(cells.c1 - cells.c0); cell <= end; ++cell) {
+          best = std::max(best, floors[cell]);
+          if (tops[cell] > best) best = lookInto(cell, r, static_cast<int32_t>(cell - static_cast<size_t>(row) * cols), row, best);
+        }
+      }
+      return best;
+    }
+    for (int32_t row = cells.r0; row <= cells.r1; ++row) {
+      const size_t line = static_cast<size_t>(row) * cols;
+      const uint32_t* const floor_line = floors.data() + line;
+      const uint32_t* const top_line = tops.data() + line;
+      const auto look = [&](int32_t col) {
+        best = std::max(best, floor_line[col]);
+        if (top_line[col] > best) best = lookInto(line + static_cast<size_t>(col), r, col, row, best);
+      };
+      const int32_t from = cells.from(row), to = cells.to(row);
+      for (int32_t col = cells.c0; col < from; ++col) look(col);
+      // Every rect of a cell that is covered is in the rect: its top says it all.
+      uint32_t run = 0;
+      for (int32_t col = from; col < to; ++col) run = std::max(run, top_line[col]);
+      best = std::max(best, run);
+      for (int32_t col = to; col <= cells.c1; ++col) look(col);
+    }
+    return best;
+  }
+
+  /// Puts a draw down: the pixels it can change and `order` (> 0), where it is drawn - which
+  /// is not below highestOrder(rect): a draw is never put under one it shares a pixel with,
+  /// and the grid counts on it.
+  ///
+  /// It is kept aside until the next one comes. One that covers it stands for it, and it
+  /// never gets to the cells: the frame of a slot for its background, a border for what it
+  /// is around.
+  void add(PixelRect rect, uint32_t order) {
+    if (cols == 0 || rows == 0) return;
+    const PixelRect r = onSurface(rect);
+    if (last_order != 0 && !r.contains(last)) put(last, last_order);
+    last = r;
+    last_order = order;
+  }
+
+private:
+  /// What lies off the surface is kept as the pixels at its edge: a draw off the surface
+  /// changes nothing, and one that only seems to be is still in order.
+  auto onSurface(PixelRect rect) const -> PixelRect {
+    PixelRect r;
+    r.x0 = std::clamp(rect.x0, 0, width - 1);
+    r.y0 = std::clamp(rect.y0, 0, height - 1);
+    r.x1 = std::clamp(rect.x1, r.x0 + 1, width);
+    r.y1 = std::clamp(rect.y1, r.y0 + 1, height);
+    return r;
+  }
+
+  /// A pixel boundary (>= 0) as a cell: a shift for the cells of every size but an odd one
+  /// asked for, where a division would cost more than the rest of the look into a cell.
+  auto cellOf(int32_t v) const -> int32_t {
+    return size_shift >= 0 ? v >> size_shift : v / size;
+  }
+
+  /// The cells a rect touches (c0..c1, r0..r1, inclusive) and, for one that is more than two
+  /// cells across, the block of them it covers (a run of every row from fr0 to fr1, the
+  /// ends not included; the last cells of a surface end with it). The cells of a smaller one
+  /// are each looked at alone, which is right for one that happens to be covered too.
+  struct Cells {
+    int32_t c0, c1, r0, r1;
+    int32_t fc0, fc1, fr0 = 0, fr1 = 0;
+
+    Cells(const BatchGrid& g, const PixelRect& r) {
+      c0 = g.cellOf(r.x0);
+      c1 = g.cellOf(r.x1 - 1);
+      r0 = g.cellOf(r.y0);
+      r1 = g.cellOf(r.y1 - 1);
+      fc0 = fc1 = c1 + 1;
+      if (c1 - c0 < 2) return;
+      const int32_t s = g.size;
+      const int32_t first = g.cellOf(r.x0 + s - 1);
+      const int32_t end = r.x1 >= g.width ? static_cast<int32_t>(g.cols) : g.cellOf(r.x1);
+      if (first >= end) return;
+      fc0 = first;
+      fc1 = end;
+      fr0 = g.cellOf(r.y0 + s - 1);
+      fr1 = r.y1 >= g.height ? static_cast<int32_t>(g.rows) : g.cellOf(r.y1);
+    }
+    /// There is a block of covered cells.
+    auto covers() const -> bool {
+      return fr0 < fr1;
+    }
+    /// The run of covered cells of a row, [from, to): empty, at the end of the row, if none.
+    auto from(int32_t row) const -> int32_t {
+      return row >= fr0 && row < fr1 ? fc0 : c1 + 1;
+    }
+    auto to(int32_t row) const -> int32_t {
+      return row >= fr0 && row < fr1 ? fc1 : c1 + 1;
+    }
+  };
+
+  /// The part of a rect inside a cell, each side in every byte of a word (see Block).
+  struct Part {
+    uint64_t x0, y0, x1, y1;
+    bool whole; // the cell, all of it
+    bool deep;  // more than twice ACROSS each way
+
+    Part(const BatchGrid& g, const PixelRect& r, int32_t col, int32_t row) {
+      const int32_t s = g.size, q = g.unit_shift, up = (1 << q) - 1;
+      const int32_t x = col * s, y = row * s;
+      const auto low_x = static_cast<uint32_t>(std::max(r.x0 - x, 0) >> q), low_y = static_cast<uint32_t>(std::max(r.y0 - y, 0) >> q);
+      const auto high_x = static_cast<uint32_t>((std::min(r.x1 - x, s) + up) >> q), high_y = static_cast<uint32_t>((std::min(r.y1 - y, s) + up) >> q);
+      x0 = low_x * EVERY_BYTE;
+      y0 = low_y * EVERY_BYTE;
+      x1 = high_x * EVERY_BYTE;
+      y1 = high_y * EVERY_BYTE;
+      whole = (low_x | low_y) == 0 && high_x == g.units && high_y == g.units;
+      deep = high_x > low_x + 2 * ACROSS && high_y > low_y + 2 * ACROSS;
+    }
+  };
+
+  /// `best`, or the highest order of the rects of the cell that share a pixel with `r`.
+  auto lookInto(size_t cell, const PixelRect& r, int32_t col, int32_t row, uint32_t best) const -> uint32_t {
+    const Part part(*this, r, col, row);
+    if (part.whole) return tops[cell];
+    const Block& b = blocks[cell];
+    // b.x0 < x1 and x0 < b.x1, and the same down: for every rect of the cell.
+    uint64_t meets = atLeast(part.x1 - EVERY_BYTE, b.x0) & atLeast(b.x1, part.x0 + EVERY_BYTE) & atLeast(part.y1 - EVERY_BYTE, b.y0) &
+                     atLeast(b.y1, part.y0 + EVERY_BYTE);
+    for (; meets != 0; meets &= meets - 1) {
+      best = std::max(best, b.order[std::countr_zero(meets) >> 3]);
+    }
+    return best;
+  }
+
+  /// Puts a draw into the cells (see add).
+  void put(const PixelRect& r, uint32_t order) {
+    const Cells cells(*this, r);
+    used_r0 = std::min(used_r0, cells.r0);
+    used_r1 = std::max(used_r1, cells.r1);
+    if (!cells.covers()) {
+      for (int32_t row = cells.r0; row <= cells.r1; ++row) {
+        for (int32_t col = cells.c0; col <= cells.c1; ++col) {
+          const size_t cell = static_cast<size_t>(row) * cols + static_cast<size_t>(col);
+          if (order <= floors[cell]) continue;
+          if (crowded[cell] >= MOST_ACROSS || coarse) {
+            floors[cell] = tops[cell] = std::max(tops[cell], order);
+            crowded[cell] = MOST_ACROSS;
+          } else {
+            putInto(cell, r, col, row, order);
           }
         }
       }
+      return;
     }
-    return max_layer;
+    for (int32_t row = cells.r0; row <= cells.r1; ++row) {
+      const size_t line = static_cast<size_t>(row) * cols;
+      uint32_t* const floor_line = floors.data() + line;
+      uint32_t* const top_line = tops.data() + line;
+      const auto mark = [&](int32_t col) {
+        const uint32_t floor = floor_line[col];
+        if (order <= floor) return;
+        if (crowded[line + static_cast<size_t>(col)] >= MOST_ACROSS || coarse) {
+          floor_line[col] = top_line[col] = std::max(top_line[col], order);
+          crowded[line + static_cast<size_t>(col)] = MOST_ACROSS;
+          return;
+        }
+        putInto(line + static_cast<size_t>(col), r, col, row, order);
+      };
+      const int32_t from = cells.from(row), to = cells.to(row);
+      for (int32_t col = cells.c0; col < from; ++col) mark(col);
+      // Nothing in a covered cell is above the draw: it is the floor and the top of it.
+      std::fill(floor_line + from, floor_line + to, order);
+      std::fill(top_line + from, top_line + to, order);
+      for (int32_t col = to; col <= cells.c1; ++col) mark(col);
+    }
   }
 
-  void markCells(const BoundingBox& bounds, uint16_t layer_id) {
-    if (cols == 0 || rows == 0) return;
-    uint32_t c0 = cellX(bounds.min.x);
-    uint32_t r0 = cellY(bounds.min.y);
-    uint32_t c1 = cellX(bounds.max.x);
-    uint32_t r1 = cellY(bounds.max.y);
-    uint32_t packed = (static_cast<uint32_t>(frame_id) << 16) | layer_id;
-    for (uint32_t r = r0; r <= r1; ++r) {
-      uint32_t row_offset = r * cols;
-      for (uint32_t c = c0; c <= c1; ++c) {
-        uint32_t& cell = cells[row_offset + c];
-        uint16_t cell_frame = static_cast<uint16_t>(cell >> 16);
-        if (cell_frame != frame_id || layer_id > static_cast<uint16_t>(cell & 0xFFFF)) {
-          cell = packed;
-        }
-      }
+  /// Puts a draw into a cell that it is above the floor of, and that is not crowded.
+  void putInto(size_t cell, const PixelRect& r, int32_t col, int32_t row, uint32_t order) {
+    const Part part(*this, r, col, row);
+    if (part.whole) {
+      floors[cell] = tops[cell] = order;
+      return;
     }
+    const uint32_t floor = floors[cell], top = tops[cell];
+    Block& b = blocks[cell];
+    constexpr uint64_t FIRST = 0xFF;
+    if (top <= floor) {
+      // No rect above the floor: whatever the block holds is of no use, and this is its first.
+      b.x0 = (MOST_UNITS * EVERY_BYTE & ~FIRST) | (part.x0 & FIRST);
+      b.y0 = (MOST_UNITS * EVERY_BYTE & ~FIRST) | (part.y0 & FIRST);
+      b.x1 = part.x1 & FIRST;
+      b.y1 = part.y1 & FIRST;
+      b.order[0] = order;
+      tops[cell] = order;
+      return;
+    }
+    // A rect inside one of the same order says nothing new. (None it is inside of is above
+    // it, see add.)
+    const uint64_t inside = atLeast(part.x0, b.x0) & atLeast(part.y0, b.y0) & atLeast(b.x1, part.x1) & atLeast(b.y1, part.y1);
+    for (uint64_t holds = inside; holds != 0; holds &= holds - 1) {
+      if (b.order[std::countr_zero(holds) >> 3] == order) return;
+    }
+    // It stands for the rects it holds, none of which is above it: they are let go. (It
+    // holds the empty ones too.)
+    const uint64_t room = atLeast(b.x0, part.x0) & atLeast(b.y0, part.y0) & atLeast(part.x1, b.x1) & atLeast(part.y1, b.y1);
+    // One that lies across another - not in it, not around it, and by more than the edge
+    // that neighbours in a layout may share - is part of a heap, and so is one more than
+    // there is room for: the cell is crowded.
+    uint64_t across = 0;
+    if (part.deep) {
+      across = atLeast(part.x1 - (ACROSS + 1) * EVERY_BYTE, b.x0) & atLeast(b.x1, part.x0 + (ACROSS + 1) * EVERY_BYTE) &
+               atLeast(part.y1 - (ACROSS + 1) * EVERY_BYTE, b.y0) & atLeast(b.y1, part.y0 + (ACROSS + 1) * EVERY_BYTE) & ~inside & ~room;
+    }
+    if (across != 0) crowded[cell]++;
+    if (crowded[cell] >= MOST_ACROSS || room == 0) {
+      floors[cell] = tops[cell] = std::max(top, order);
+      crowded[cell] = MOST_ACROSS;
+      return;
+    }
+    const uint64_t bytes = (room >> 7) * 0xFF;
+    const uint32_t shift = static_cast<uint32_t>(std::countr_zero(room)) & ~7u;
+    const uint64_t keep = ~bytes | (FIRST << shift), gone = bytes & ~(FIRST << shift);
+    b.x0 = ((b.x0 & keep) | (gone & MOST_UNITS * EVERY_BYTE)) ^ ((b.x0 ^ part.x0) & (FIRST << shift));
+    b.y0 = ((b.y0 & keep) | (gone & MOST_UNITS * EVERY_BYTE)) ^ ((b.y0 ^ part.y0) & (FIRST << shift));
+    b.x1 = (b.x1 & keep) ^ ((b.x1 ^ part.x1) & (FIRST << shift));
+    b.y1 = (b.y1 & keep) ^ ((b.y1 ^ part.y1) & (FIRST << shift));
+    b.order[shift >> 3] = order;
+    tops[cell] = std::max(top, order);
   }
 };
 
@@ -1029,6 +1367,20 @@ public:
              StableList<TypedCommand<SdfBorderContents>>, StableList<TypedCommand<SdfTextureContents>>, StableList<TypedCommand<ImageContents>>,
              StableList<TypedCommand<ShadowContents>>, StableList<TypedCommand<PathContents>>>
       command_lists;
+  /// The ends of the uniform blocks of the image commands (see ImageColorUniforms).
+  StableList<ImageColorUniforms> image_color_uniforms;
+
+  /// Where a command may point for the end of `block`: the last one handed out if that is
+  /// the same, which it is for a run of pictures of one colour space under one filter.
+  auto imageColorUniforms(const image::FragmentUBO& block) -> const ImageColorUniforms* {
+    const void* const end = &block.u_xform;
+    if (!image_color_uniforms.empty() && memcmp(&image_color_uniforms.back(), end, sizeof(ImageColorUniforms)) == 0) {
+      return &image_color_uniforms.back();
+    }
+    ImageColorUniforms& color = image_color_uniforms.emplace_back();
+    memcpy(static_cast<void*>(&color), end, sizeof(ImageColorUniforms));
+    return &color;
+  }
 
   template<class CONTENTS>
   auto commandList() -> StableList<TypedCommand<CONTENTS>>& {
@@ -1045,8 +1397,22 @@ public:
   /// Scissor of each batch in the pass being encoded (empty: the batch draws nothing).
   std::vector<Scissor> pass_scissors;
   UniformWriter uniform_writer;
+  /// Bytes that are written before they are read: growing them does not clear them (a
+  /// vector would write megabytes of zeros every frame under what is copied in next).
+  struct RawBytes {
+    std::unique_ptr<uint8_t[]> bytes;
+    size_t room = 0;
+    auto data() -> uint8_t* { return bytes.get(); }
+    auto data() const -> const uint8_t* { return bytes.get(); }
+    void resize(size_t size) {
+      if (size > room) {
+        room = std::max(size, room * 2);
+        bytes = std::make_unique_for_overwrite<uint8_t[]>(room);
+      }
+    }
+  };
   /// Instance data of the batches of the segment being encoded, back to back.
-  std::vector<uint8_t> batch_instances;
+  RawBytes batch_instances;
   uint32_t next_clip_mask_id = 1;
 
   /// What drawImage* use when no paint is given.
@@ -1080,7 +1446,6 @@ public:
   PathFrame path_frame;
   bool path_frame_held = false;
 
-  BatchGrid grid;
 
   /// Drops everything recorded (commands, layers and what they hold on to) and keeps the
   /// memory it was recorded in, within limits, for the next recording.
@@ -1089,6 +1454,7 @@ public:
     constexpr size_t MOST_LAYERS_KEPT = 64;
     constexpr size_t MOST_COMMANDS_KEPT_PER_LAYER = 16384;
     std::apply([](auto&... list) { (list.clear(MOST_CHUNKS_KEPT), ...); }, command_lists);
+    image_color_uniforms.clear(1);
     clip_mask_pool.clear();
     last_clip_span = {};
     pending_fill = {}; // its layer and commands may come back at the same addresses
@@ -1162,11 +1528,48 @@ public:
   /// The instances of every glyph run recorded since setSurface() (see GlyphRun).
   std::vector<font_alpha::Instance> glyph_instances;
 
-  /// buildBatches: the newest batch a command of a given kind could join, and for every batch
-  /// the one before it of the same kind (see batchSlot).
-  static constexpr size_t BATCH_SLOTS = 1024;
-  std::vector<int32_t> batch_slot_heads;
-  std::vector<int32_t> batch_slot_prev;
+  /// What buildBatches works with. Nothing in it outlives a segment: it is kept for its
+  /// memory.
+  struct BatchSort {
+    /// What sorting needs of a command. The commands of a frame are megabytes recorded a
+    /// while ago; each is read once to fill this in, and sorting reads these, side by side.
+    struct Key {
+      PixelRect reach; // the pixels it can change (writeReach)
+      uint32_t state;  // what it is drawn with (drawStateOf)
+      uint32_t bytes;  // its instance data (instanceBytes)
+      uint32_t batch;  // the batch it went into
+      Scissor scissor;
+    };
+    /// A draw state met in the segment: everything two commands must have in common to
+    /// share a batch, but for the scissor (sameDrawState). It is compared once - a command
+    /// against the states of its bucket - and is a number from then on.
+    struct State {
+      uint64_t hash;
+      const DrawCommand* first; // the first command that had it
+      int32_t next;             // the state before it in the bucket
+    };
+    static constexpr size_t BUCKETS = 1024;
+
+    std::vector<Key> keys;        // by command
+    std::vector<State> states;
+    std::vector<int32_t> buckets; // the last state of each bucket (drawStateHash), or -1
+
+    /// The batches of every state, a list from the one drawn last to the one drawn first.
+    std::vector<int32_t> last_batch;  // by state: the head of its list, or -1
+    std::vector<int32_t> batch_below; // by batch: the one of its state drawn before it
+    std::vector<int32_t> batch_above; // by batch: the one drawn after it
+
+    /// Where every batch is drawn (batchOrder) and how many batches each level has.
+    std::vector<uint32_t> orders; // by batch
+    std::vector<uint32_t> level_sizes;
+    /// Room to put the batches in the order of their levels. Once they are (`moved`),
+    /// `orders` says where each went instead: see batchOf.
+    std::vector<CommandBatch> in_order;
+    bool moved = false;
+
+    BatchGrid grid;
+  };
+  BatchSort sort;
 
   CanvasPrivate() {
     default_image_paint.color = RG_WHITE;
@@ -1988,10 +2391,6 @@ public:
     return true;
   }
 
-  static auto scissorWillCutObject(const DrawCommand& cmd) -> bool {
-    return !cmd.clip_bounds.contains(cmd.bounds);
-  }
-
   /// Makes a command made with newCommand() part of the current segment. Returns false if
   /// it was culled: the command is then gone.
   auto addCommand(DrawCommand& cmd) -> bool {
@@ -2144,7 +2543,7 @@ public:
 
   static auto sameState(const ImageContents& a, const ImageContents& b) -> bool {
     return a.s_texture == b.s_texture && a.s_sampler == b.s_sampler && a.s_dst == b.s_dst &&
-           sameBlock(a.fragment_ubo, b.fragment_ubo) && sameMask(a, b);
+           a.fragment_ubo == b.fragment_ubo && sameMask(a, b);
   }
 
   static auto sameState(const ShadowContents& a, const ShadowContents& b) -> bool {
@@ -2162,28 +2561,30 @@ public:
                                                      a.vertex_ubo.u_fillMatrix1 == b.vertex_ubo.u_fillMatrix1);
   }
 
-  auto canMergeCommandsIgnoringScissor(const CommandBatch& batch, const DrawCommand& cmd) const -> bool {
-    if (batch.type != cmd.type || !clipSpansEqual(batch.proto->clip, cmd.clip)) return false;
-    return visitContents(cmd, [&]<typename C>(const C& contents) {
-      return sameState(contentsOf<C>(*batch.proto), contents);
+  /// Whether a batch may hold the two, their scissors aside.
+  auto sameDrawState(const DrawCommand& a, const DrawCommand& b) const -> bool {
+    if (a.type != b.type || a.blend_mode != b.blend_mode || !clipSpansEqual(a.clip, b.clip)) return false;
+    return visitContents(b, [&]<typename C>(const C& contents) {
+      return sameState(contentsOf<C>(a), contents);
     });
   }
 
-  auto canAddToBatch(const CommandBatch& batch, const DrawCommand& cmd) const -> bool {
-    if (batch.type != cmd.type || batch.blend_mode != cmd.blend_mode) {
-      return false;
-    }
+  static auto pixelsOf(const Scissor& scissor) -> PixelRect {
+    return {scissor.x, scissor.y, scissor.x + scissor.width, scissor.y + scissor.height};
+  }
 
-    if (!canMergeCommandsIgnoringScissor(batch, cmd)) return false;
-    if (batch.scissor == cmd.scissor) return true;
-
-    // The batch would be drawn under the union of the two scissors: only if that uncovers
-    // nothing either of them cut away.
+  /// Whether a command of the state of a batch, under another scissor, may join it.
+  /// `reach`: the pixels the command can change (writeReach).
+  auto canShareScissor(const CommandBatch& batch, const DrawCommand& cmd, const PixelRect& reach) const -> bool {
+    // The batch would be drawn under one scissor that holds the two: only if that uncovers
+    // nothing either of them cut away. A draw that lies within its own scissor has nothing
+    // cut away (the items of a list that are all inside the list); one that reaches past it
+    // (the item at the edge) stays under its own.
     if (cmd.exact_scissor || batch.proto->exact_scissor) return false;
-    const bool cmd_scissor_grows = !cmd.clip_bounds.contains(batch.clip_bounds);
-    if (cmd_scissor_grows && scissorWillCutObject(cmd) && cmd.type == CommandType::FontAlpha) return false;
-    const bool batch_scissor_grows = !batch.clip_bounds.contains(cmd.clip_bounds);
-    return !batch_scissor_grows || cmd.clip_bounds.contains(batch.bounds);
+    const PixelRect cmd_scissor = pixelsOf(cmd.scissor), batch_scissor = pixelsOf(batch.scissor);
+    const PixelRect both = cmd_scissor.join(batch_scissor);
+    const PixelRect cmd_shown = reach.intersect(both), batch_shown = batch.reach.intersect(both);
+    return (cmd_shown.empty() || cmd_scissor.contains(cmd_shown)) && (batch_shown.empty() || batch_scissor.contains(batch_shown));
   }
 
   /// How many bytes of batch_instances a command may take (see writeInstance).
@@ -2230,10 +2631,9 @@ public:
     }, cmd.instance);
   }
 
-  /// What every command of a batch has in common with any command that could join it, hashed
-  /// (see canAddToBatch: the type, the blend mode, the texture drawn and the clip mask). Two
-  /// commands in different slots never share a batch; two in the same slot may.
-  static auto batchSlot(const DrawCommand& cmd) -> size_t {
+  /// What tells most draw states apart, hashed: the type, the blend mode, the texture drawn
+  /// and the clip mask. Commands of one state have one hash (see sameDrawState).
+  static auto drawStateHash(const DrawCommand& cmd) -> uint64_t {
     const void* texture = nullptr;
     const void* mask = nullptr;
     visitContents(cmd, [&]<typename C>(const C& c) {
@@ -2248,71 +2648,307 @@ public:
     uint64_t h = static_cast<uint64_t>(cmd.type) * 0x9E3779B97F4A7C15ull + static_cast<uint64_t>(cmd.blend_mode);
     h = (h ^ reinterpret_cast<uintptr_t>(texture)) * 0x9E3779B97F4A7C15ull;
     h = (h ^ reinterpret_cast<uintptr_t>(mask)) * 0x9E3779B97F4A7C15ull;
-    return static_cast<size_t>(h >> 40) & (BATCH_SLOTS - 1);
+    return h;
   }
 
-  /// Sorts the commands of a segment into batches. First every command is given its batch
-  /// and the batches learn how much instance data they hold; then the instances are written
-  /// into one buffer, batch after batch. Nothing here allocates once the buffers have grown
-  /// to the size of a frame.
-  void buildBatches(std::span<DrawCommand* const> segment_commands) {
-    RG_TRACE_SCOPE("regfx::CanvasPrivate::buildBatches");
-    batches.clear();
-    batch_instances.clear();
+  /// The number of the command's draw state among those of the segment (BatchSort::State).
+  /// The states of a bucket are looked through a bounded way; past that an equal state is
+  /// taken for a new one, which costs a batch.
+  auto drawStateOf(const DrawCommand& cmd) -> uint32_t {
+    constexpr uint32_t MOST_LOOKED = 64;
+    const uint64_t hash = drawStateHash(cmd);
+    int32_t& last = sort.buckets[static_cast<size_t>(hash >> 40) & (BatchSort::BUCKETS - 1)];
+    uint32_t looked = 0;
+    for (int32_t si = last; si >= 0 && looked < MOST_LOOKED; si = sort.states[static_cast<size_t>(si)].next, looked++) {
+      const BatchSort::State& state = sort.states[static_cast<size_t>(si)];
+      if (state.hash == hash && sameDrawState(*state.first, cmd)) {
+        return static_cast<uint32_t>(si);
+      }
+    }
+    const auto si = static_cast<int32_t>(sort.states.size());
+    sort.states.push_back({hash, &cmd, last});
+    last = si;
+    return static_cast<uint32_t>(si);
+  }
 
-    if (segment_commands.empty()) {
-      return;
+  /// A float as a pixel boundary, within what an int holds (and a NaN as the lowest). No
+  /// branch and no call: there are eight of these to a command, and std::floor is a call
+  /// where there is no SSE4.1.
+  static auto pixelFloor(float v) -> int32_t {
+    v = v > -1e6f ? v : -1e6f;
+    v = v < 1e6f ? v : 1e6f;
+    const int32_t whole = static_cast<int32_t>(v);
+    return whole - static_cast<int32_t>(static_cast<float>(whole) > v);
+  }
+  static auto pixelCeil(float v) -> int32_t {
+    v = v > -1e6f ? v : -1e6f;
+    v = v < 1e6f ? v : 1e6f;
+    const int32_t whole = static_cast<int32_t>(v);
+    return whole + static_cast<int32_t>(static_cast<float>(whole) < v);
+  }
+
+  /// The pixels a command can change: what two draws must share for their order to matter.
+  ///
+  /// Its bounds hold them, and are two pixels wider all around than its shape, for any shape.
+  /// An upright rect is known better. Its edge is anti-aliased by the share of each pixel
+  /// inside it (sdf_shape.hlsl: a box filter one pixel wide), which is 0 for a pixel the rect
+  /// does not enter, and a draw that adds nothing with SrcOver leaves the pixel as it was. So
+  /// it reaches the pixels its rect enters and no further: two pictures side by side, edge to
+  /// edge, share none. A rounded one gets a pixel more: the coverage of an arc is measured
+  /// along its normal, and next to a corner that reaches a little past the side.
+  ///
+  /// The rect is not read from the instance: it is the bounds less what they were widened
+  /// by (reach_inset, set where the command is made), which are in the first cache line of
+  /// a command that buildBatches reads anyway.
+  static auto writeReach(const DrawCommand& c) -> PixelRect {
+    // Other blend modes may change a pixel they do not cover, and a replacing rect writes all
+    // of its quad; a filtered layer is placed when it is encoded.
+    if (c.reach_inset > 0.0f && c.blend_mode == BlendMode::SrcOver && !c.exact_scissor && !c.deferred_filter) {
+      // An edge a thousandth of a pixel into the next one (a boundary that is not quite a
+      // whole number after the transform) covers a thousandth of it: nothing an 8 or a 10
+      // bit target can hold.
+      constexpr float SLACK = 1.0f / 1024.0f;
+      const float in = c.reach_inset + SLACK;
+      const PixelRect reach {pixelFloor(c.bounds.min.x + in), pixelFloor(c.bounds.min.y + in), pixelCeil(c.bounds.max.x - in),
+                             pixelCeil(c.bounds.max.y - in)};
+      if (reach.x1 > reach.x0 && reach.y1 > reach.y0) return reach;
+    }
+    return {pixelFloor(c.bounds.min.x), pixelFloor(c.bounds.min.y), pixelCeil(c.bounds.max.x), pixelCeil(c.bounds.max.y)};
+  }
+
+  /// DrawCommand::reach_inset of a rect drawn with `transform`, whose bounds are two pixels
+  /// wider than it. `flat`: a part that is all covered, exactly its pixels and no edge.
+  static auto reachInset(const Matrix2D& transform, const Rounding& rounding, bool flat) -> float {
+    if (transform.b != 0.0f || transform.c != 0.0f) return 0.0f;
+    const bool rounded = !flat && (rounding.tl > 0.0f || rounding.tr > 0.0f || rounding.bl > 0.0f || rounding.br > 0.0f);
+    return rounded ? 1.0f : 2.0f;
+  }
+
+  /// Where a batch is drawn among the batches of a segment: by level, and within a level in
+  /// the order the batches were opened. Never 0, which the grid reads as "nothing here".
+  static constexpr uint32_t MOST_LEVELS = 1u << 16;
+  static constexpr uint32_t MOST_BATCHES_OF_LEVEL = (1u << 16) - 1;
+  static auto batchOrder(uint32_t level, uint32_t index) -> uint32_t {
+    return ((level << 16) | index) + 1;
+  }
+  static auto levelOf(uint32_t order) -> uint32_t {
+    return (order - 1) >> 16;
+  }
+
+  /// Sorts the commands of a segment into batches: as few as their order allows.
+  ///
+  /// The order of two draws matters only if they can change the same pixel (writeReach), and
+  /// then the later one has to be drawn in the same batch (the instances of a batch are drawn
+  /// in the order of their commands) or in a later one. The grid gives every command the
+  /// latest batch it shares a pixel with: its bound. It joins the earliest batch of its draw
+  /// state at or after the bound, which leaves the most room for what is drawn over it.
+  ///
+  /// With none to join it opens one, and where that batch is drawn decides what can join it
+  /// later. It is not put after every batch there is but one level above its bound - the
+  /// first level for a draw on bare ground. The backgrounds of a grid of slots are one batch
+  /// on the first level, their frames one on the second and their icons one on the third,
+  /// however the draws are interleaved and whatever else is on the screen; opened last, the
+  /// batch of the second icon would be above the frame of the third slot, and every slot
+  /// would get batches of its own.
+  ///
+  /// Three passes: what sorting asks of the commands is read into keys; every key is given
+  /// its batch, and the batches learn how much instance data they hold; the instances are
+  /// written into one buffer, batch after batch. Nothing here allocates once the buffers have
+  /// grown to the size of a frame.
+  void buildBatches(std::span<DrawCommand* const> commands) {
+    RG_TRACE_SCOPE("regfx::CanvasPrivate::buildBatches");
+    readKeys(commands);
+    // An order is 32 bits, a level and a place in it of 16 each. A segment that runs out of
+    // either (65536 kinds of draw stacked on each other, or as many side by side) is sorted
+    // again with every batch opened after all the others: an order for each, whatever the
+    // segment is.
+    if (!assignBatches(commands, true)) {
+      assignBatches(commands, false);
+    }
+    writeInstances(commands);
+  }
+
+  /// The first pass of buildBatches. Nothing read of one command depends on another, so the
+  /// processor fetches several at once; the sorting that follows is one long chain of each
+  /// step waiting for the last, and waits for no memory.
+  void readKeys(std::span<DrawCommand* const> commands) {
+    sort.keys.resize(commands.size());
+    sort.states.clear();
+    sort.buckets.assign(BatchSort::BUCKETS, -1);
+    for (size_t i = 0; i < commands.size(); i++) {
+      const DrawCommand& cmd = *commands[i];
+      sort.keys[i] = {writeReach(cmd), drawStateOf(cmd), instanceBytes(cmd), 0, cmd.scissor};
+    }
+  }
+
+  /// The second pass of buildBatches: gives every command its batch and puts the batches in
+  /// the order they are drawn in. False if `levels` were asked for and there is no room for
+  /// them.
+  auto assignBatches(std::span<DrawCommand* const> commands, bool levels) -> bool {
+    batches.clear();
+    sort.moved = false;
+    if (commands.empty()) {
+      return true;
     }
 
-    grid.reset(surface_size.width, surface_size.height);
-    batch_slot_heads.assign(BATCH_SLOTS, -1);
-    batch_slot_prev.clear();
+    sort.grid.reset(surface_size.width, surface_size.height);
+    sort.last_batch.assign(sort.states.size(), -1);
+    sort.batch_below.clear();
+    sort.batch_above.clear();
+    sort.orders.clear();
+    sort.level_sizes.clear();
 
-    for (DrawCommand* cmd_ptr : segment_commands) {
-      DrawCommand& cmd = *cmd_ptr;
-      uint16_t max_batch_idx = grid.getMaxLayer(cmd.bounds);
+    // Where most draws open a batch of their own (a wall of pictures, each its own texture)
+    // there is nothing to sort out, and the grid is told not to try: looked at every
+    // WINDOW commands, so that a segment may be both.
+    constexpr size_t WINDOW = 256;
+    size_t window_end = WINDOW, opened = 0;
 
-      int32_t found_batch = -1;
-      // The grid counts batches in 16 bits. Past that a cell only says "one of the batches
-      // from there on": the command may then join the newest batch or open one of its own.
-      const int32_t start_batch = max_batch_idx == UINT16_MAX ? static_cast<int32_t>(batches.size()) - 1
-                                                              : (max_batch_idx == 0 ? 0 : max_batch_idx - 1);
-
-      // The newest batch the command may join that is not below anything it overlaps. Only
-      // the batches of its own kind are looked at, so a scene of a few thousand draws that
-      // share nothing (covers, each its own texture) does not walk every batch for every draw.
-      const size_t slot = batchSlot(cmd);
-      for (int32_t bi = batch_slot_heads[slot]; bi >= start_batch; bi = batch_slot_prev[static_cast<size_t>(bi)]) {
-        if (canAddToBatch(batches[static_cast<size_t>(bi)], cmd)) {
-          found_batch = bi;
-          break;
-        }
+    for (size_t i = 0; i < commands.size(); i++) {
+      if (i == window_end) {
+        sort.grid.coarse = opened * 2 > WINDOW;
+        window_end += WINDOW;
+        opened = 0;
       }
+      BatchSort::Key& key = sort.keys[i];
+      const DrawCommand& cmd = *commands[i];
+      const uint32_t bound = sort.grid.highestOrder(key.reach);
 
-      if (found_batch >= 0) {
-        CommandBatch& batch = batches[static_cast<size_t>(found_batch)];
-        if (!(batch.scissor == cmd.scissor)) {
+      int32_t found = findBatch(key, cmd, bound);
+      if (found >= 0) {
+        CommandBatch& batch = batches[static_cast<size_t>(found)];
+        if (!(batch.scissor == key.scissor)) {
           batch.clip_bounds = unionBounds(batch.clip_bounds, cmd.clip_bounds);
           batch.scissor = toScissor(batch.clip_bounds, surface_size);
         }
-        batch.bounds = unionBounds(batch.bounds, cmd.bounds);
+        batch.reach = batch.reach.join(key.reach);
       } else {
-        found_batch = static_cast<int32_t>(batches.size());
-        CommandBatch& batch = batches.emplace_back();
-        batch.type = cmd.type;
-        batch.blend_mode = cmd.blend_mode;
-        batch.clip_bounds = cmd.clip_bounds;
-        batch.bounds = cmd.bounds;
-        batch.scissor = cmd.scissor;
-        batch.proto = &cmd;
-        batch_slot_prev.push_back(batch_slot_heads[slot]);
-        batch_slot_heads[slot] = found_batch;
+        found = openBatch(key, cmd, bound, levels);
+        if (found < 0) return false;
+        opened++;
       }
-      cmd.batch = static_cast<uint32_t>(found_batch);
-      batches[static_cast<size_t>(found_batch)].data_bytes += instanceBytes(cmd);
-      grid.markCells(cmd.bounds, static_cast<uint16_t>(std::min<int32_t>(found_batch + 1, UINT16_MAX)));
+      key.batch = static_cast<uint32_t>(found);
+      batches[static_cast<size_t>(found)].data_bytes += key.bytes;
+      sort.grid.add(key.reach, sort.orders[static_cast<size_t>(found)]);
     }
 
+    orderBatches();
+    return true;
+  }
+
+  /// The earliest batch the command may join that is not below anything it shares a pixel
+  /// with (`bound`), or -1. Only the batches of its own draw state are looked at, so a scene
+  /// of a few thousand draws that share nothing (covers, each its own texture) does not walk
+  /// every batch for every draw: down from the last one to the bound, and up again to the
+  /// first that takes the command.
+  ///
+  /// The list is walked a bounded way, whatever is in it: a segment of thousands of draws of
+  /// one state that share no batch (each under its own scissor) would otherwise try each
+  /// against all before it. A walk cut short misses a batch to join, which costs a batch and
+  /// never the order of the draws: a batch is only joined at or above the bound.
+  auto findBatch(const BatchSort::Key& key, const DrawCommand& cmd, uint32_t bound) const -> int32_t {
+    constexpr uint32_t MOST_SEEN = 256;
+    constexpr uint32_t MOST_TRIED = 32;
+    int32_t lowest = -1;
+    uint32_t seen = 0;
+    for (int32_t bi = sort.last_batch[key.state]; bi >= 0 && sort.orders[static_cast<size_t>(bi)] >= bound && seen < MOST_SEEN;
+         bi = sort.batch_below[static_cast<size_t>(bi)], seen++) {
+      lowest = bi;
+    }
+    uint32_t tried = 0;
+    for (int32_t bi = lowest; bi >= 0 && tried < MOST_TRIED; bi = sort.batch_above[static_cast<size_t>(bi)]) {
+      if (sort.orders[static_cast<size_t>(bi)] < bound) continue; // (a list a little out of order: see openBatch)
+      const CommandBatch& batch = batches[static_cast<size_t>(bi)];
+      if (batch.scissor == key.scissor || canShareScissor(batch, cmd, key.reach)) {
+        return bi;
+      }
+      tried++;
+    }
+    return -1;
+  }
+
+  /// Opens a batch for a command that found none to join: one level above its `bound`, or
+  /// after every other batch without `levels`. -1 if there is no room among the levels.
+  auto openBatch(const BatchSort::Key& key, const DrawCommand& cmd, uint32_t bound, bool levels) -> int32_t {
+    const auto opened = static_cast<int32_t>(batches.size());
+    uint32_t order = static_cast<uint32_t>(opened) + 1;
+    if (levels) {
+      uint32_t level = bound == 0 ? 0 : levelOf(bound) + 1;
+      if (sort.grid.coarse && !sort.level_sizes.empty()) {
+        // Nothing is being batched: the batches are left in the order of their draws (on
+        // the last level, or one more when that is full), which is the order their
+        // commands and textures lie in memory. Sorted by level they would be drawn
+        // from all over it.
+        const auto last = static_cast<uint32_t>(sort.level_sizes.size()) - 1;
+        level = std::max(level, sort.level_sizes[last] < MOST_BATCHES_OF_LEVEL ? last : last + 1);
+      }
+      if (level >= MOST_LEVELS) return -1;
+      if (sort.level_sizes.size() <= level) sort.level_sizes.resize(static_cast<size_t>(level) + 1, 0);
+      if (sort.level_sizes[level] >= MOST_BATCHES_OF_LEVEL) return -1;
+      order = batchOrder(level, sort.level_sizes[level]++);
+    }
+
+    CommandBatch& batch = batches.emplace_back();
+    batch.type = cmd.type;
+    batch.blend_mode = cmd.blend_mode;
+    batch.clip_bounds = cmd.clip_bounds;
+    batch.reach = key.reach;
+    batch.scissor = cmd.scissor;
+    batch.proto = &cmd;
+    sort.orders.push_back(order);
+
+    // Into the list of its state, under the batches drawn after it. As far as a bounded
+    // walk gets: past that the list is a little out of order, which findBatch allows for.
+    constexpr uint32_t MOST_PASSED = 64;
+    int32_t above = -1, below = sort.last_batch[key.state];
+    for (uint32_t passed = 0; below >= 0 && sort.orders[static_cast<size_t>(below)] > order && passed < MOST_PASSED; passed++) {
+      above = below;
+      below = sort.batch_below[static_cast<size_t>(below)];
+    }
+    sort.batch_below.push_back(below);
+    sort.batch_above.push_back(above);
+    if (below >= 0) sort.batch_above[static_cast<size_t>(below)] = opened;
+    if (above >= 0) {
+      sort.batch_below[static_cast<size_t>(above)] = opened;
+    } else {
+      sort.last_batch[key.state] = opened;
+    }
+    return opened;
+  }
+
+  /// Puts the batches in the order they are drawn in: level after level, and within a level
+  /// as they were opened.
+  void orderBatches() {
+    if (sort.level_sizes.size() <= 1) return; // one level, or none: they are in order
+    // `level_sizes` turns into where each level starts.
+    uint32_t first = 0;
+    for (uint32_t& level : sort.level_sizes) {
+      const uint32_t count = level;
+      level = first;
+      first += count;
+    }
+    sort.in_order.resize(batches.size());
+    for (size_t i = 0; i < batches.size(); i++) {
+      const uint32_t order = sort.orders[i];
+      const uint32_t at = sort.level_sizes[levelOf(order)] + ((order - 1) & 0xFFFFu);
+      sort.in_order[at] = std::move(batches[i]);
+      sort.orders[i] = at;
+    }
+    batches.swap(sort.in_order);
+    sort.in_order.clear();
+    // (The keys are not told where their batches went: that would be one more pass over
+    // them. batchOf looks it up.)
+    sort.moved = true;
+  }
+
+  /// The batch a command was given, where orderBatches left it.
+  auto batchOf(const BatchSort::Key& key) -> CommandBatch& {
+    return batches[sort.moved ? sort.orders[key.batch] : key.batch];
+  }
+
+  /// The third pass of buildBatches: lays the batches out in batch_instances and writes the
+  /// instances of the commands into them.
+  void writeInstances(std::span<DrawCommand* const> commands) {
     // Every batch starts on a 16 byte boundary of the buffer (and so of the upload).
     uint32_t total = 0;
     for (CommandBatch& batch : batches) {
@@ -2320,8 +2956,8 @@ public:
       total += (batch.data_bytes + 15u) & ~15u;
     }
     batch_instances.resize(total);
-    for (const DrawCommand* cmd : segment_commands) {
-      writeInstance(batches[cmd->batch], *cmd);
+    for (size_t i = 0; i < commands.size(); i++) {
+      writeInstance(batchOf(sort.keys[i]), *commands[i]);
     }
   }
 
@@ -2592,6 +3228,7 @@ public:
     } else {
       cmd.bounds = inflateBounds(computeBounds(transform, extent), 2.0f);
     }
+    cmd.reach_inset = reachInset(transform, rounding, part && inside);
 
     sdf.vertex_ubo.u_rtMatrix = rt_matrix;
     // A `setup` that returns false says the part would change nothing: it goes.
@@ -3409,6 +4046,7 @@ public:
   void attach(ContextPrivate* next) {
     if (next == context) return;
     if (context) std::erase(context->clients, this);
+    forgetContextObjects();
     context = next;
     if (context) context->clients.push_back(this);
   }
@@ -3417,6 +4055,7 @@ public:
   /// memory, and the path frame that was taken from it has nowhere to go back to.
   void contextGone() final {
     context = nullptr; // (first: nothing below hands anything back to it)
+    forgetContextObjects();
     resetAll();
     dual_source_available = false;
     dual_source_ok = false;
@@ -3595,6 +4234,7 @@ public:
   ///
   /// (Splitting a rounded picture into inside and edge strips, as large fills are, does not
   /// pay: five commands cost more on the CPU than the pixels save on the GPU.)
+  /// (Takes the textures and the sampler out of `d`.)
   void addImageDraw(ImageDraw& d) {
     if (!d.texture) return;
     const Matrix2D& m = d.transform;
@@ -3621,10 +4261,11 @@ public:
     cmd.deferred_filter = d.deferred_filter;
 
     auto& ic = cmd.contents;
-    ic.s_texture = d.texture;
-    ic.s_sampler = d.sampler;
+    ic.s_texture = std::move(d.texture);
+    ic.s_sampler = std::move(d.sampler);
     ic.vertex_ubo.u_rtMatrix = rt_matrix;
-    ic.fragment_ubo = d.ubo;
+    ic.fragment_ubo.setHead(d.ubo);
+    ic.fragment_ubo.color = imageColorUniforms(d.ubo);
 
     image::Instance inst {};
     setTransform(inst, d.transform);
@@ -3644,6 +4285,7 @@ public:
                         std::min(part->max_x, hx) + hx, std::min(part->max_y, hy) + hy};
       cmd.bounds = inflateBounds(computeBounds(d.transform, local), 2.0f);
     }
+    cmd.reach_inset = reachInset(d.transform, d.rounding, part && inside);
     cmd.instance = inst;
 
     if (isAdvancedBlendMode(d.blend) || isCoverageUnsafeBlendMode(d.blend)) {
@@ -3677,7 +4319,7 @@ public:
         dropCommand(cmd);
         return;
       }
-      ic.s_mask = d.coverage;
+      ic.s_mask = std::move(d.coverage);
       ic.vertex_ubo.u_maskMatrix0 = d.coverage_uv0;
       ic.vertex_ubo.u_maskMatrix1 = d.coverage_uv1;
       ic.fragment_ubo.u_flags |= IMG_MASK | IMG_MASK_COVERAGE;
@@ -3746,6 +4388,13 @@ public:
     addImageDraw(d);
   }
 
+  /// The samplers of the context, by what samplerFor is asked for.
+  std::array<Arc<Sampler>, 2 * 3 * 3 * 3> sampler_table;
+
+  void forgetContextObjects() {
+    sampler_table.fill(nullptr);
+  }
+
   auto samplerFor(FilterMode filter, MipmapMode mip, WrapMode wx, WrapMode wy) -> Arc<Sampler> {
     SamplerDesc d;
     d.min_filter = filter;
@@ -3753,7 +4402,11 @@ public:
     d.mipmap_mode = mip;
     d.wrap_s = wx;
     d.wrap_t = wy;
-    return context->getSampler(d);
+    // There are few of them and every picture asks for one: the context is asked once each.
+    const size_t at = static_cast<size_t>(filter) + 2 * (static_cast<size_t>(mip) + 3 * (static_cast<size_t>(wx) + 3 * static_cast<size_t>(wy)));
+    if (at >= sampler_table.size()) return context->getSampler(d);
+    if (!sampler_table[at]) sampler_table[at] = context->getSampler(d);
+    return sampler_table[at];
   }
 
   static auto wrapFor(TileMode t) -> WrapMode {
@@ -3797,8 +4450,10 @@ public:
     Arc<Texture> texture = ip->prepare(context, image);
     if (!texture) return;
 
+    // (The texture and the sampler are handed on, not copied, down to the command: a copy
+    // is two locked writes to a counter, and there were five of them to a picture.)
     ImageDraw d;
-    d.texture = texture;
+    d.texture = std::move(texture);
     d.blend = paint.blend_mode;
     d.transform = current_state.matrix;
     d.transform.translate(dst.min_x, dst.min_y);
@@ -3817,9 +4472,16 @@ public:
       to_display = Matrix2D(src.width() / dst.width(), 0.0f, 0.0f, src.height() / dst.height(), src.min_x, src.min_y);
     }
     // display px -> stored uv
-    float o0[3], o1[3];
-    orientationToUv(ip->orientation, static_cast<float>(ip->storedWidth()), static_cast<float>(ip->storedHeight()), o0, o1);
-    const Matrix2D to_uv(o0[0], o1[0], o0[1], o1[1], o0[2], o1[2]);
+    // (A picture stored upright - nearly every one - is not sent through orientationToUv:
+    // the same numbers, without a call that hands them back through memory.)
+    Matrix2D to_uv;
+    if (ip->orientation == Orientation::TopLeft) {
+      to_uv = Matrix2D(1.0f / static_cast<float>(ip->storedWidth()), 0.0f, 0.0f, 1.0f / static_cast<float>(ip->storedHeight()), 0.0f, 0.0f);
+    } else {
+      float o0[3], o1[3];
+      orientationToUv(ip->orientation, static_cast<float>(ip->storedWidth()), static_cast<float>(ip->storedHeight()), o0, o1);
+      to_uv = Matrix2D(o0[0], o1[0], o0[1], o1[1], o0[2], o1[2]);
+    }
     const Matrix2D m = to_uv * to_display;
     d.uv0[0] = m.a;
     d.uv0[1] = m.c;
@@ -3880,7 +4542,7 @@ public:
         break;
     }
     // The reduction filter picks its mip level itself and has to know where the chain ends.
-    d.ubo.u_cubic.z = static_cast<float>(std::max(texture->getDesc().mip_levels, 1u) - 1);
+    d.ubo.u_cubic.z = static_cast<float>(std::max(d.texture->getDesc().mip_levels, 1u) - 1);
     d.sampler = samplerFor(filter, mip, local ? wrapFor(tile_x) : WrapMode::ClampToEdge, local ? wrapFor(tile_y) : WrapMode::ClampToEdge);
 
     // Color
@@ -3903,7 +4565,8 @@ public:
       }
     }
     if ((d.ubo.u_flags & IMG_MIPMAP) && !local && !reducedCopiesOff()) {
-      useReducedCopy(d, ip, texture, src, dst);
+      const Arc<Texture> stored = d.texture;
+      useReducedCopy(d, ip, stored, src, dst);
     }
     addImageDraw(d);
   }
@@ -5028,11 +5691,11 @@ void Canvas::drawParagraph(const Paragraph& paragraph, Point offset) {
 }
 
 void Canvas::setGridCellSize(uint32_t cell_size) {
-  pimpl->grid.setCellSize(cell_size);
+  pimpl->sort.grid.setCellSize(cell_size);
 }
 
 auto Canvas::getGridCellSize() const -> uint32_t {
-  return pimpl->grid.cell_size;
+  return pimpl->sort.grid.cell_size;
 }
 
 } // namespace regfx

@@ -10,6 +10,35 @@
 
 namespace regfx::text {
 
+namespace {
+
+/// A wave of `width` from x = 0: half waves from one extremum to the other, close to a sine,
+/// starting at the lower one. The last one is cut at `width`, so the line needs no clip.
+auto WavePath(float width, float thickness) -> Path {
+  Path path;
+  if (!std::isfinite(width) || !std::isfinite(thickness)) return path;
+  // A line of a size no surface has (an absurd letter spacing) must not make the loop endless.
+  constexpr int MOST_HALF_WAVES = 1 << 16;
+  const float amplitude = std::max(thickness * 1.25f, 1.0f);
+  const float half_wave = amplitude * 2.0f;
+  float from = amplitude;
+  path.moveTo(0.0f, from);
+  for (int i = 0; i < MOST_HALF_WAVES; ++i) {
+    const float x = static_cast<float>(i) * half_wave;
+    if (x >= width) break;
+    // Control points at thirds make x linear in the curve parameter: splitting at t cuts at x.
+    const float t = std::min((width - x) / half_wave, 1.0f);
+    const float rise = -2.0f * from;
+    path.cubicTo(x + t * half_wave / 3.0f, from,
+                 x + t * half_wave * 2.0f / 3.0f, from + rise * t * t,
+                 x + t * half_wave, from + rise * t * t * (3.0f - 2.0f * t));
+    from = -from;
+  }
+  return path;
+}
+
+} // namespace
+
 void ParagraphLayout::clear() {
   valid = false;
   height = 0.0f;
@@ -709,6 +738,13 @@ void LayoutEngine::finishLine(const Line& line, ParagraphLayout& out) {
     }
     if (style.decoration != TextDecoration::None && f.font >= 0) {
       emitDecorations(line, f, first_decoration, out);
+    }
+  }
+  // After the loop: fragments extend the lines of their neighbours.
+  for (size_t k = first_decoration; k < out.decorations.size(); ++k) {
+    DecorationOp& op = out.decorations[k];
+    if (content_.styles[op.style].decoration_style == DecorationStyle::Wavy) {
+      op.wave = WavePath(op.x1 - op.x0, op.thickness);
     }
   }
 }

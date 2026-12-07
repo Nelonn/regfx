@@ -18,6 +18,7 @@
 // reference index ranges into them, so a layout reuses its buffers and does not allocate once
 // they have grown.
 
+#include <regfx/path.hpp>
 #include <regfx/text.hpp>
 
 #include "font_collection.hpp"
@@ -222,6 +223,9 @@ struct DecorationOp {
   float y = 0.0f; // center of the line
   float thickness = 0.0f;
   uint32_t style = 0;
+  /// Wavy lines only: the center line, starting at x = 0, y = 0 being `y`. Built with the
+  /// layout so that painting reuses what the canvas cached for it.
+  Path wave;
 };
 
 struct ParagraphLayout {

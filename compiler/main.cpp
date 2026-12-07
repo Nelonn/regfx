@@ -4,7 +4,7 @@
 #include <iostream>
 #include <sstream>
 #include <rgshader.hpp>
-#include <shader_bundle_generated.h>
+#include <shader_bundle.hpp>
 
 namespace fs = std::filesystem;
 
@@ -31,11 +31,6 @@ auto loadFileBytes(const fs::path& path) -> std::vector<uint8_t> {
   file.seekg(0, std::ios_base::beg);
   file.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
   return bytes;
-}
-
-auto stringOrEmpty(const flatbuffers::String* str) -> std::string_view {
-  if (!str) return {};
-  return {str->data(), str->size()};
 }
 
 auto splitTargets(const std::vector<std::string>& values) -> std::vector<std::string> {
@@ -82,92 +77,78 @@ void setTarget(rgshader::Targets& targets, std::string_view name, bool enabled) 
   }
 }
 
-void dumpStage(std::string_view name, const regfx::shader::BundleStage* stage) {
+auto shaderStageName(regfx::shader::ShaderStage stage) -> std::string_view {
+  switch (stage) {
+    case regfx::shader::ShaderStage::Vertex: return "Vertex";
+    case regfx::shader::ShaderStage::Fragment: return "Fragment";
+    case regfx::shader::ShaderStage::Compute: return "Compute";
+  }
+  return "";
+}
+
+auto inputFormatName(regfx::shader::InputFormat format) -> std::string_view {
+  static constexpr std::string_view NAMES[] = {"Float", "Float2", "Float3", "Float4", "Int", "Int2", "Int3", "Int4", "UInt", "UInt2", "UInt3", "UInt4"};
+  static_assert(std::size(NAMES) == regfx::shader::INPUT_FORMAT_COUNT);
+  return NAMES[static_cast<size_t>(format)];
+}
+
+void dumpResources(std::string_view title, std::string_view set_name, const std::vector<regfx::shader::Resource>& items, bool with_size) {
+  std::cout << "  " << title << " (" << items.size() << "):" << std::endl;
+  for (const auto& item : items) {
+    std::cout << "    - name: " << item.name << ", " << set_name << ": " << item.set << ", binding: " << item.binding;
+    if (with_size) std::cout << ", size: " << item.size;
+    std::cout << std::endl;
+  }
+}
+
+void dumpStage(std::string_view name, const std::optional<regfx::shader::Stage>& stage) {
   std::cout << name << ":" << std::endl;
   if (!stage) {
     std::cout << "  <missing>" << std::endl;
     return;
   }
-
-  const auto* uniforms = stage->uniforms();
-  const auto* textures = stage->textures();
-  const auto* storage_buffers = stage->storage_buffers();
-  const auto* attributes = stage->attributes();
-  const auto* shader = stage->shader();
-
-  std::cout << "  stage: " << regfx::shader::EnumNameShaderStage(stage->stage()) << std::endl;
-  std::cout << "  entrypoint: " << stringOrEmpty(stage->entrypoint()) << std::endl;
-  std::cout << "  shader_bytes: " << (shader ? shader->size() : 0) << std::endl;
-  std::cout << "  geometry_stride: " << stage->geometry_stride() << std::endl;
-  std::cout << "  instance_stride: " << stage->instance_stride() << std::endl;
-
-  std::cout << "  uniforms (" << (uniforms ? uniforms->size() : 0) << "):" << std::endl;
-  if (uniforms) {
-    for (uint32_t i = 0; i < uniforms->size(); ++i) {
-      const auto* uniform = uniforms->Get(i);
-      std::cout << "    - name: " << stringOrEmpty(uniform->name())
-                << ", set/location: " << uniform->location()
-                << ", binding: " << uniform->binding()
-                << ", size: " << uniform->size() << std::endl;
-    }
+  std::cout << "  stage: " << shaderStageName(stage->stage) << std::endl;
+  std::cout << "  entrypoint: " << stage->entrypoint << std::endl;
+  std::cout << "  shader_bytes: " << stage->code.size() << std::endl;
+  std::cout << "  geometry_stride: " << stage->geometry_stride << std::endl;
+  std::cout << "  instance_stride: " << stage->instance_stride << std::endl;
+  if (stage->stage == regfx::shader::ShaderStage::Compute) {
+    std::cout << "  local_size: " << stage->local_size[0] << "x" << stage->local_size[1] << "x" << stage->local_size[2] << std::endl;
   }
-
-  std::cout << "  textures (" << (textures ? textures->size() : 0) << "):" << std::endl;
-  if (textures) {
-    for (uint32_t i = 0; i < textures->size(); ++i) {
-      const auto* texture = textures->Get(i);
-      std::cout << "    - name: " << stringOrEmpty(texture->name())
-                << ", set: " << texture->set()
-                << ", binding: " << texture->binding() << std::endl;
-    }
-  }
-
-  std::cout << "  storage_buffers (" << (storage_buffers ? storage_buffers->size() : 0) << "):" << std::endl;
-  if (storage_buffers) {
-    for (uint32_t i = 0; i < storage_buffers->size(); ++i) {
-      const auto* storage = storage_buffers->Get(i);
-      std::cout << "    - name: " << stringOrEmpty(storage->name())
-                << ", set/location: " << storage->location()
-                << ", binding: " << storage->binding()
-                << ", size: " << storage->size() << std::endl;
-    }
-  }
-
-  std::cout << "  attributes (" << (attributes ? attributes->size() : 0) << "):" << std::endl;
-  if (attributes) {
-    for (uint32_t i = 0; i < attributes->size(); ++i) {
-      const auto* attr = attributes->Get(i);
-      std::cout << "    - location: " << attr->location()
-                << ", format: " << regfx::shader::EnumNameInputFormat(attr->format())
-                << ", offset: " << attr->offset()
-                << ", normalized: " << (attr->normalized() ? "true" : "false")
-                << ", binding: " << regfx::shader::EnumNameVertexBinding(attr->binding()) << std::endl;
-    }
+  dumpResources("uniforms", "set/location", stage->uniforms, true);
+  dumpResources("textures", "set", stage->textures, false);
+  dumpResources("storage_buffers", "set/location", stage->storage_buffers, true);
+  std::cout << "  attributes (" << stage->attributes.size() << "):" << std::endl;
+  for (const auto& attr : stage->attributes) {
+    std::cout << "    - location: " << attr.location
+              << ", format: " << inputFormatName(attr.format)
+              << ", offset: " << attr.offset
+              << ", normalized: " << (attr.normalized ? "true" : "false")
+              << ", binding: " << (attr.binding == regfx::shader::VertexBinding::Instance ? "Instance" : "Geometry") << std::endl;
   }
 }
 
 auto dumpShaderBundle(const fs::path& path) -> int {
+  using regfx::shader::Target;
   std::vector<uint8_t> bytes = loadFileBytes(path);
   if (bytes.empty()) {
     std::cerr << "Empty shader bundle: " << path.string() << std::endl;
     return 1;
   }
-  flatbuffers::Verifier verifier(bytes.data(), bytes.size());
-  if (!verifier.VerifyBuffer<regfx::shader::BundleStages>("RGFX")) {
+  const std::optional<regfx::shader::Bundle> bundle = regfx::shader::readBundle(bytes);
+  if (!bundle) {
     std::cerr << "Invalid rgsh bundle: " << path.string() << std::endl;
     return 1;
   }
-
-  const auto* stages = flatbuffers::GetRoot<regfx::shader::BundleStages>(bytes.data());
   std::cout << "file: " << path.string() << std::endl;
-  dumpStage("opengl", stages->opengl());
-  dumpStage("opengl_es3", stages->opengl_es3());
-  dumpStage("d3d12", stages->d3d12());
-  dumpStage("metal_mac", stages->metal_mac());
-  dumpStage("metal_ios", stages->metal_ios());
-  dumpStage("metal_ios_sim", stages->metal_ios_sim());
-  dumpStage("vulkan", stages->vulkan());
-  dumpStage("webgpu", stages->webgpu());
+  dumpStage("opengl", regfx::shader::stageOf(*bundle, Target::OpenGL));
+  dumpStage("opengl_es3", regfx::shader::stageOf(*bundle, Target::OpenGLES3));
+  dumpStage("d3d12", regfx::shader::stageOf(*bundle, Target::D3D12));
+  dumpStage("metal_mac", regfx::shader::stageOf(*bundle, Target::MetalMac));
+  dumpStage("metal_ios", regfx::shader::stageOf(*bundle, Target::MetalIOS));
+  dumpStage("metal_ios_sim", regfx::shader::stageOf(*bundle, Target::MetalIOSSimulator));
+  dumpStage("vulkan", regfx::shader::stageOf(*bundle, Target::Vulkan));
+  dumpStage("webgpu", regfx::shader::stageOf(*bundle, Target::WebGPU));
   return 0;
 }
 

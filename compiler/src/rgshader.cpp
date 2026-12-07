@@ -7,7 +7,7 @@
 #include <format>
 #include <exec.hpp>
 #include <tmp.hpp>
-#include <shader_bundle_generated.h>
+#include <shader_bundle.hpp>
 #include <spirv-tools/optimizer.hpp>
 #if defined(_WIN32)
 #include <Windows.h>
@@ -23,6 +23,7 @@
 #include <spirv_hlsl.hpp>
 #include <spirv_msl.hpp>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 
@@ -212,12 +213,25 @@ auto ToBytes(std::string_view str) -> std::span<const uint8_t> { return {reinter
 
 auto ToBundleShaderStage(ShaderType shader_type) -> regfx::shader::ShaderStage {
   switch (shader_type) {
-    case ShaderType::VERTEX: return regfx::shader::ShaderStage_Vertex;
-    case ShaderType::FRAGMENT: return regfx::shader::ShaderStage_Fragment;
-    case ShaderType::COMPUTE: return regfx::shader::ShaderStage_Compute;
-    default: return regfx::shader::ShaderStage_Vertex;
+    case ShaderType::VERTEX: return regfx::shader::ShaderStage::Vertex;
+    case ShaderType::FRAGMENT: return regfx::shader::ShaderStage::Fragment;
+    case ShaderType::COMPUTE: return regfx::shader::ShaderStage::Compute;
+    default: return regfx::shader::ShaderStage::Vertex;
   }
 }
+
+/// Keeps the strings and code a regfx::shader::Stage views until the bundle is written.
+class Arena {
+public:
+  auto keep(std::string str) -> std::string_view { return strings.emplace_back(std::move(str)); }
+  auto keep(std::span<const uint8_t> bytes) -> std::span<const uint8_t> {
+    const std::string& str = strings.emplace_back(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    return {reinterpret_cast<const uint8_t*>(str.data()), str.size()};
+  }
+
+private:
+  std::deque<std::string> strings; // (a deque does not move its elements as it grows)
+};
 
 void RenameGLSLStageInterface(spirv_cross::CompilerGLSL& compiler, ShaderType shader_type) {
   auto resources = compiler.get_shader_resources();
@@ -364,95 +378,41 @@ auto CompileToMetal(
   return bytes;
 }
 
-struct ShaderReflection {
-  flatbuffers::Offset<flatbuffers::String> entrypoint;
-  flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<regfx::shader::UniformDescription>>> uniforms;
-  flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<regfx::shader::UniformTexture>>> textures;
-  flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<regfx::shader::StorageBufferDescription>>> storage_buffers;
-  flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<regfx::shader::VertexInputAttribute>>> attributes;
-  uint32_t geometry_stride = 0;
-  uint32_t instance_stride = 0;
-  std::array<uint32_t, 3> local_size = {0, 0, 0};
-};
+/// A stage without its code.
+using ShaderReflection = regfx::shader::Stage;
 
-auto CreateBundleStage(
-    flatbuffers::FlatBufferBuilder& builder,
-    ShaderType type,
-    const ShaderReflection& refl,
-    std::span<const uint8_t> shader) -> flatbuffers::Offset<regfx::shader::BundleStage> {
-  auto shader_offset = builder.CreateVector(shader.data(), shader.size());
-
-  regfx::shader::BundleStageBuilder stage_builder(builder);
-  stage_builder.add_stage(ToBundleShaderStage(type));
-  stage_builder.add_entrypoint(refl.entrypoint);
-  if (refl.uniforms.o) {
-    stage_builder.add_uniforms(refl.uniforms);
-  }
-  if (refl.textures.o) {
-    stage_builder.add_textures(refl.textures);
-  }
-  if (refl.storage_buffers.o) {
-    stage_builder.add_storage_buffers(refl.storage_buffers);
-  }
-  if (refl.attributes.o) {
-    stage_builder.add_attributes(refl.attributes);
-  }
-  stage_builder.add_geometry_stride(refl.geometry_stride);
-  stage_builder.add_instance_stride(refl.instance_stride);
-  stage_builder.add_shader(shader_offset);
-  stage_builder.add_local_size_x(refl.local_size[0]);
-  stage_builder.add_local_size_y(refl.local_size[1]);
-  stage_builder.add_local_size_z(refl.local_size[2]);
-  return stage_builder.Finish();
+auto CreateBundleStage(Arena& arena, ShaderType type, ShaderReflection refl, std::span<const uint8_t> shader) -> regfx::shader::Stage {
+  refl.stage = ToBundleShaderStage(type);
+  refl.code = arena.keep(shader);
+  return refl;
 }
 
-auto GetShaderReflection(const std::vector<uint32_t>& spv, flatbuffers::FlatBufferBuilder& builder, uint8_t instance_loc) -> ShaderReflection {
+auto GetShaderReflection(const std::vector<uint32_t>& spv, Arena& arena, uint8_t instance_loc) -> ShaderReflection {
+  using regfx::shader::InputFormat;
   spirv_cross::Compiler compiler(spv);
   auto resources = compiler.get_shader_resources();
 
-  auto entrypoint = builder.CreateString(compiler.get_entry_points_and_stages()[0].name);
+  ShaderReflection refl;
+  refl.entrypoint = arena.keep(compiler.get_entry_points_and_stages()[0].name);
 
-  std::vector<flatbuffers::Offset<regfx::shader::UniformDescription>> uniform_offsets;
   for (const auto& resource : resources.uniform_buffers) {
     auto set = compiler.get_decoration(resource.id, spv::DecorationDescriptorSet);
     auto binding = compiler.get_decoration(resource.id, spv::DecorationBinding);
     auto size = compiler.get_declared_struct_size(compiler.get_type(resource.base_type_id));
-
-    auto name_offset = builder.CreateString(ToBackendResourceName(resource.name));
-    regfx::shader::UniformDescriptionBuilder uniform_builder(builder);
-    uniform_builder.add_name(name_offset);
-    uniform_builder.add_location(set);
-    uniform_builder.add_binding(binding);
-    uniform_builder.add_size(static_cast<uint32_t>(size));
-    uniform_offsets.push_back(uniform_builder.Finish());
+    refl.uniforms.push_back({arena.keep(ToBackendResourceName(resource.name)), set, binding, static_cast<uint32_t>(size)});
   }
 
-  std::vector<flatbuffers::Offset<regfx::shader::StorageBufferDescription>> storage_buffer_offsets;
   for (const auto& resource : resources.storage_buffers) {
     auto set = compiler.get_decoration(resource.id, spv::DecorationDescriptorSet);
     auto binding = compiler.get_decoration(resource.id, spv::DecorationBinding);
     auto size = compiler.get_declared_struct_size(compiler.get_type(resource.base_type_id));
-
-    auto name_offset = builder.CreateString(ToBackendResourceName(resource.name));
-    regfx::shader::StorageBufferDescriptionBuilder storage_builder(builder);
-    storage_builder.add_name(name_offset);
-    storage_builder.add_location(set);
-    storage_builder.add_binding(binding);
-    storage_builder.add_size(static_cast<uint32_t>(size));
-    storage_buffer_offsets.push_back(storage_builder.Finish());
+    refl.storage_buffers.push_back({arena.keep(ToBackendResourceName(resource.name)), set, binding, static_cast<uint32_t>(size)});
   }
 
-  std::vector<flatbuffers::Offset<regfx::shader::UniformTexture>> texture_offsets;
   for (const auto& resource : resources.sampled_images) {
     auto set = compiler.get_decoration(resource.id, spv::DecorationDescriptorSet);
     auto binding = compiler.get_decoration(resource.id, spv::DecorationBinding);
-
-    auto name_offset = builder.CreateString(ToBackendResourceName(resource.name));
-    regfx::shader::UniformTextureBuilder texture_builder(builder);
-    texture_builder.add_name(name_offset);
-    texture_builder.add_set(set);
-    texture_builder.add_binding(binding);
-    texture_offsets.push_back(texture_builder.Finish());
+    refl.textures.push_back({arena.keep(ToBackendResourceName(resource.name)), set, binding, 0});
   }
 
   std::vector sorted_inputs(resources.stage_inputs.begin(), resources.stage_inputs.end());
@@ -466,81 +426,59 @@ auto GetShaderReflection(const std::vector<uint32_t>& spv, flatbuffers::FlatBuff
   uint32_t instance_offset = 0;
   bool instancing_enabled = (instance_loc > 0);
 
-  std::vector<flatbuffers::Offset<regfx::shader::VertexInputAttribute>> attribute_offsets;
   for (const auto& resource : sorted_inputs) {
     auto location = compiler.get_decoration(resource.id, spv::DecorationLocation);
     auto type = compiler.get_type(resource.base_type_id);
 
-    regfx::shader::InputFormat format = regfx::shader::InputFormat_Float;
+    InputFormat format = InputFormat::Float;
     uint32_t attribute_size = 0;
 
     if (type.basetype == spirv_cross::SPIRType::Float) {
       switch (type.vecsize) {
-        case 1: format = regfx::shader::InputFormat_Float; attribute_size = 4; break;
-        case 2: format = regfx::shader::InputFormat_Float2; attribute_size = 8; break;
-        case 3: format = regfx::shader::InputFormat_Float3; attribute_size = 12; break;
-        case 4: format = regfx::shader::InputFormat_Float4; attribute_size = 16; break;
+        case 1: format = InputFormat::Float; attribute_size = 4; break;
+        case 2: format = InputFormat::Float2; attribute_size = 8; break;
+        case 3: format = InputFormat::Float3; attribute_size = 12; break;
+        case 4: format = InputFormat::Float4; attribute_size = 16; break;
         default: throw std::runtime_error("unsupported vertex input vector size");
       }
     } else if (type.basetype == spirv_cross::SPIRType::Int) {
       switch (type.vecsize) {
-        case 1: format = regfx::shader::InputFormat_Int; attribute_size = 4; break;
-        case 2: format = regfx::shader::InputFormat_Int2; attribute_size = 8; break;
-        case 3: format = regfx::shader::InputFormat_Int3; attribute_size = 12; break;
-        case 4: format = regfx::shader::InputFormat_Int4; attribute_size = 16; break;
+        case 1: format = InputFormat::Int; attribute_size = 4; break;
+        case 2: format = InputFormat::Int2; attribute_size = 8; break;
+        case 3: format = InputFormat::Int3; attribute_size = 12; break;
+        case 4: format = InputFormat::Int4; attribute_size = 16; break;
         default: throw std::runtime_error("unsupported vertex input vector size");
       }
     } else if (type.basetype == spirv_cross::SPIRType::UInt) {
       switch (type.vecsize) {
-        case 1: format = regfx::shader::InputFormat_UInt; attribute_size = 4; break;
-        case 2: format = regfx::shader::InputFormat_UInt2; attribute_size = 8; break;
-        case 3: format = regfx::shader::InputFormat_UInt3; attribute_size = 12; break;
-        case 4: format = regfx::shader::InputFormat_UInt4; attribute_size = 16; break;
+        case 1: format = InputFormat::UInt; attribute_size = 4; break;
+        case 2: format = InputFormat::UInt2; attribute_size = 8; break;
+        case 3: format = InputFormat::UInt3; attribute_size = 12; break;
+        case 4: format = InputFormat::UInt4; attribute_size = 16; break;
         default: throw std::runtime_error("unsupported vertex input vector size");
       }
     }
 
     bool is_instance = instancing_enabled && (location >= instance_loc);
-    regfx::shader::VertexBinding binding = is_instance ? regfx::shader::VertexBinding_Instance : regfx::shader::VertexBinding_Geometry;
+    regfx::shader::VertexBinding binding = is_instance ? regfx::shader::VertexBinding::Instance : regfx::shader::VertexBinding::Geometry;
     uint32_t& current_offset = is_instance ? instance_offset : geometry_offset;
 
-    regfx::shader::VertexInputAttributeBuilder attribute_builder(builder);
-    attribute_builder.add_location(location);
-    attribute_builder.add_format(format);
-    attribute_builder.add_offset(current_offset);
-    attribute_builder.add_normalized(false);
-    attribute_builder.add_binding(binding);
-    attribute_offsets.push_back(attribute_builder.Finish());
+    refl.attributes.push_back({location, format, current_offset, false, binding});
 
     current_offset += attribute_size;
   }
 
-  auto uniforms_vector = uniform_offsets.empty()
-      ? flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<regfx::shader::UniformDescription>>>()
-      : builder.CreateVector(uniform_offsets);
-
-  auto textures_vector = texture_offsets.empty()
-      ? flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<regfx::shader::UniformTexture>>>()
-      : builder.CreateVector(texture_offsets);
-
-  auto storage_buffers_vector = storage_buffer_offsets.empty()
-      ? flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<regfx::shader::StorageBufferDescription>>>()
-      : builder.CreateVector(storage_buffer_offsets);
-
-  auto attributes_vector = attribute_offsets.empty()
-      ? flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<regfx::shader::VertexInputAttribute>>>()
-      : builder.CreateVector(attribute_offsets);
-
   // Metal does not have the size of a work group in the shader: the dispatch is told it.
-  std::array<uint32_t, 3> local_size = {0, 0, 0};
   if (compiler.get_execution_model() == spv::ExecutionModelGLCompute) {
     for (uint32_t axis = 0; axis < 3; axis++) {
       // (std::max): windows.h has a macro of that name.
-      local_size[axis] = (std::max)(compiler.get_execution_mode_argument(spv::ExecutionModeLocalSize, axis), 1u);
+      refl.local_size[axis] = (std::max)(compiler.get_execution_mode_argument(spv::ExecutionModeLocalSize, axis), 1u);
     }
   }
 
-  return {entrypoint, uniforms_vector, textures_vector, storage_buffers_vector, attributes_vector, geometry_offset, instance_offset, local_size};
+  refl.geometry_stride = geometry_offset;
+  refl.instance_stride = instance_offset;
+  return refl;
 }
 
 
@@ -673,90 +611,33 @@ auto CompileToWGSL(const std::vector<uint32_t>& spv, std::string_view filepath, 
 
 // --- Merging bundles --------------------------------------------------------------------------
 
-template<class T>
-static auto CopyVectorOfTables(flatbuffers::FlatBufferBuilder& builder, const flatbuffers::Vector<flatbuffers::Offset<T>>* items, auto&& copy)
-    -> flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<T>>> {
-  if (!items) return {};
-  std::vector<flatbuffers::Offset<T>> offsets;
-  for (const T* item : *items) {
-    offsets.push_back(copy(item));
-  }
-  return builder.CreateVector(offsets);
-}
-
-static auto CopyString(flatbuffers::FlatBufferBuilder& builder, const flatbuffers::String* str) -> flatbuffers::Offset<flatbuffers::String> {
-  return str ? builder.CreateString(str->c_str(), str->size()) : flatbuffers::Offset<flatbuffers::String>();
-}
-
-static auto CopyStage(flatbuffers::FlatBufferBuilder& builder, const regfx::shader::BundleStage* stage)
-    -> flatbuffers::Offset<regfx::shader::BundleStage> {
-  using namespace regfx::shader;
-  if (!stage) return {};
-  auto entrypoint = CopyString(builder, stage->entrypoint());
-  auto uniforms = CopyVectorOfTables(builder, stage->uniforms(), [&](const UniformDescription* u) {
-    return CreateUniformDescription(builder, CopyString(builder, u->name()), u->location(), u->binding(), u->size());
-  });
-  auto textures = CopyVectorOfTables(builder, stage->textures(), [&](const UniformTexture* t) {
-    return CreateUniformTexture(builder, CopyString(builder, t->name()), t->set(), t->binding());
-  });
-  auto storage_buffers = CopyVectorOfTables(builder, stage->storage_buffers(), [&](const StorageBufferDescription* b) {
-    return CreateStorageBufferDescription(builder, CopyString(builder, b->name()), b->location(), b->binding(), b->size());
-  });
-  auto attributes = CopyVectorOfTables(builder, stage->attributes(), [&](const VertexInputAttribute* a) {
-    return CreateVertexInputAttribute(builder, a->location(), a->format(), a->offset(), a->normalized(), a->binding());
-  });
-  auto shader = stage->shader() ? builder.CreateVector(stage->shader()->data(), stage->shader()->size()) : flatbuffers::Offset<flatbuffers::Vector<uint8_t>>();
-  return CreateBundleStage(builder, stage->stage(), entrypoint, uniforms, textures, storage_buffers, stage->geometry_stride(), stage->instance_stride(),
-                           attributes, shader, stage->local_size_x(), stage->local_size_y(), stage->local_size_z());
-}
-
 auto MergeBundles(std::span<const uint8_t> bundle, std::span<const uint8_t> previous) -> std::vector<uint8_t> {
-  using namespace regfx::shader;
-  const auto verify = [](std::span<const uint8_t> bytes) {
-    flatbuffers::Verifier verifier(bytes.data(), bytes.size());
-    return !bytes.empty() && verifier.VerifyBuffer<BundleStages>("RGFX");
-  };
-  if (!verify(bundle)) throw std::runtime_error("MergeBundles: the new bundle is not a valid rgsh file");
-  if (!verify(previous)) return {bundle.begin(), bundle.end()};
-  const auto* a = flatbuffers::GetRoot<BundleStages>(bundle.data());
-  const auto* b = flatbuffers::GetRoot<BundleStages>(previous.data());
-  flatbuffers::FlatBufferBuilder builder;
-  const auto pick = [&](const BundleStage* mine, const BundleStage* theirs) { return CopyStage(builder, mine ? mine : theirs); };
-  auto opengl = pick(a->opengl(), b->opengl());
-  auto opengl_es3 = pick(a->opengl_es3(), b->opengl_es3());
-  auto d3d12 = pick(a->d3d12(), b->d3d12());
-  auto metal_mac = pick(a->metal_mac(), b->metal_mac());
-  auto metal_ios = pick(a->metal_ios(), b->metal_ios());
-  auto metal_ios_sim = pick(a->metal_ios_sim(), b->metal_ios_sim());
-  auto vulkan = pick(a->vulkan(), b->vulkan());
-  auto webgpu = pick(a->webgpu(), b->webgpu());
-  builder.Finish(CreateBundleStages(builder, opengl, opengl_es3, d3d12, metal_mac, metal_ios, metal_ios_sim, vulkan, webgpu), "RGFX");
-  auto span = builder.GetBufferSpan();
-  return {span.begin(), span.end()};
+  std::optional<regfx::shader::Bundle> mine = regfx::shader::readBundle(bundle);
+  if (!mine) throw std::runtime_error("MergeBundles: the new bundle is not a valid rgsh file");
+  const std::optional<regfx::shader::Bundle> theirs = regfx::shader::readBundle(previous);
+  if (!theirs) return {bundle.begin(), bundle.end()};
+  for (size_t target = 0; target < regfx::shader::TARGET_COUNT; target++) {
+    if (!(*mine)[target]) (*mine)[target] = (*theirs)[target];
+  }
+  return regfx::shader::writeBundle(*mine);
 }
 
 auto ExtractBundle(std::span<const uint8_t> bundle, const Targets& targets) -> std::vector<uint8_t> {
-  using namespace regfx::shader;
-  flatbuffers::Verifier verifier(bundle.data(), bundle.size());
-  if (bundle.empty() || !verifier.VerifyBuffer<BundleStages>("RGFX")) {
-    throw std::runtime_error("ExtractBundle: not a valid rgsh file");
-  }
-  const auto* stages = flatbuffers::GetRoot<BundleStages>(bundle.data());
-  flatbuffers::FlatBufferBuilder builder;
-  const auto keep = [&](bool selected, const BundleStage* stage) {
-    return selected ? CopyStage(builder, stage) : flatbuffers::Offset<BundleStage>();
+  using regfx::shader::Target;
+  std::optional<regfx::shader::Bundle> stages = regfx::shader::readBundle(bundle);
+  if (!stages) throw std::runtime_error("ExtractBundle: not a valid rgsh file");
+  const auto keep = [&](bool selected, Target target) {
+    if (!selected) regfx::shader::stageOf(*stages, target).reset();
   };
-  auto opengl = keep(targets.gl, stages->opengl());
-  auto opengl_es3 = keep(targets.gles, stages->opengl_es3());
-  auto d3d12 = keep(targets.d3d12, stages->d3d12());
-  auto metal_mac = keep(targets.metal, stages->metal_mac());
-  auto metal_ios = keep(targets.metal, stages->metal_ios());
-  auto metal_ios_sim = keep(targets.metal, stages->metal_ios_sim());
-  auto vulkan = keep(targets.vulkan, stages->vulkan());
-  auto webgpu = keep(targets.webgpu, stages->webgpu());
-  builder.Finish(CreateBundleStages(builder, opengl, opengl_es3, d3d12, metal_mac, metal_ios, metal_ios_sim, vulkan, webgpu), "RGFX");
-  auto span = builder.GetBufferSpan();
-  return {span.begin(), span.end()};
+  keep(targets.gl, Target::OpenGL);
+  keep(targets.gles, Target::OpenGLES3);
+  keep(targets.d3d12, Target::D3D12);
+  keep(targets.metal, Target::MetalMac);
+  keep(targets.metal, Target::MetalIOS);
+  keep(targets.metal, Target::MetalIOSSimulator);
+  keep(targets.vulkan, Target::Vulkan);
+  keep(targets.webgpu, Target::WebGPU);
+  return regfx::shader::writeBundle(*stages);
 }
 
 auto CompileShader(
@@ -774,16 +655,10 @@ auto CompileShader(
     basename = basename.substr(0, last_dot);
   }
 
-  flatbuffers::FlatBufferBuilder builder;
-
-  flatbuffers::Offset<regfx::shader::BundleStage> opengl;
-  flatbuffers::Offset<regfx::shader::BundleStage> opengl_es3;
-  flatbuffers::Offset<regfx::shader::BundleStage> d3d12;
-  flatbuffers::Offset<regfx::shader::BundleStage> metal_mac;
-  flatbuffers::Offset<regfx::shader::BundleStage> metal_ios;
-  flatbuffers::Offset<regfx::shader::BundleStage> metal_ios_sim;
-  flatbuffers::Offset<regfx::shader::BundleStage> vulkan;
-  flatbuffers::Offset<regfx::shader::BundleStage> webgpu;
+  using regfx::shader::Target;
+  Arena arena;
+  regfx::shader::Bundle bundle;
+  const auto stage = [&bundle](Target target) -> std::optional<regfx::shader::Stage>& { return regfx::shader::stageOf(bundle, target); };
 
   Targets targets = options.targets;
   if (type == ShaderType::COMPUTE && !options.allow_opengl_compute) {
@@ -797,7 +672,7 @@ auto CompileShader(
     }
     spirv_cross::CompilerGLSL compiler(spv);
     RenameGLSLStageInterface(compiler, type);
-    auto refl = GetShaderReflection(spv, builder, options.instance_loc);
+    auto refl = GetShaderReflection(spv, arena, options.instance_loc);
     compiler.set_common_options({
         .version = type == ShaderType::COMPUTE ? 430u : 330u,
         .enable_420pack_extension = false,
@@ -806,7 +681,7 @@ auto CompileShader(
         .force_zero_initialized_variables = true,
     });
     std::string glsl_code = compiler.compile();
-    opengl = CreateBundleStage(builder, type, refl, ToBytes(glsl_code));
+    stage(Target::OpenGL) = CreateBundleStage(arena, type, refl, ToBytes(glsl_code));
   }
   if (targets.gles) {
     std::vector<uint32_t> spv = CompileToSPIRV(source, type, true, true, OPENGL_ES_DEFINITIONS, options.include_dirs, filepath);
@@ -815,7 +690,7 @@ auto CompileShader(
     }
     spirv_cross::CompilerGLSL compiler(spv);
     RenameGLSLStageInterface(compiler, type);
-    auto refl = GetShaderReflection(spv, builder, options.instance_loc);
+    auto refl = GetShaderReflection(spv, arena, options.instance_loc);
     compiler.set_common_options({
         .version = type == ShaderType::COMPUTE ? 310u : 300u,
         .es = true,
@@ -826,25 +701,25 @@ auto CompileShader(
     });
     RequireDualSourceExtension(compiler, type);
     std::string glsl_code = compiler.compile();
-    opengl_es3 = CreateBundleStage(builder, type, refl, ToBytes(glsl_code));
+    stage(Target::OpenGLES3) = CreateBundleStage(arena, type, refl, ToBytes(glsl_code));
   }
   if (targets.vulkan) {
     std::vector<uint32_t> spv = CompileToSPIRV(source, type, false, false, VULKAN_DEFINITIONS, options.include_dirs, filepath);
     if (spv.empty()) {
       throw std::runtime_error("Failed to compile SPIR-V for Vulkan target");
     }
-    auto refl = GetShaderReflection(spv, builder, options.instance_loc);
+    auto refl = GetShaderReflection(spv, arena, options.instance_loc);
     std::span spv_bytes(reinterpret_cast<const uint8_t*>(spv.data()), spv.size() * sizeof(uint32_t));
-    vulkan = CreateBundleStage(builder, type, refl, spv_bytes);
+    stage(Target::Vulkan) = CreateBundleStage(arena, type, refl, spv_bytes);
   }
   if (targets.d3d12) {
     std::vector<uint32_t> refl_spv = CompileToSPIRV(source, type, false, false, DIRECTX_DEFINITIONS, options.include_dirs, filepath);
     if (refl_spv.empty()) {
       throw std::runtime_error("Failed to compile SPIR-V reflection data for DirectX target");
     }
-    auto refl = GetShaderReflection(refl_spv, builder, options.instance_loc);
+    auto refl = GetShaderReflection(refl_spv, arena, options.instance_loc);
     auto dxil = CompileToDX(source, type, filepath, options.include_dirs);
-    d3d12 = CreateBundleStage(builder, type, refl, dxil);
+    stage(Target::D3D12) = CreateBundleStage(arena, type, refl, dxil);
   }
   if (targets.webgpu) {
     const std::string naga = FindNaga(options);
@@ -863,12 +738,12 @@ auto CompileShader(
         throw std::runtime_error("Failed to compile SPIR-V for WebGPU target");
       }
       // Reflected before the split: a texture is listed once, at the binding of the pair.
-      auto refl = GetShaderReflection(spv, builder, options.instance_loc);
+      auto refl = GetShaderReflection(spv, arena, options.instance_loc);
       std::string wgsl = CompileToWGSL(SplitCombinedImageSamplers(std::move(spv), filepath), filepath, basename, naga);
       if (options.dump_wgsl) {
         std::cout << "--- WGSL (" << filepath << ") ---\n" << wgsl << "\n--- END WGSL ---\n" << std::endl;
       }
-      webgpu = CreateBundleStage(builder, type, refl, ToBytes(wgsl));
+      stage(Target::WebGPU) = CreateBundleStage(arena, type, refl, ToBytes(wgsl));
     }
   }
 #if defined(__APPLE__)
@@ -879,31 +754,18 @@ auto CompileShader(
     }
     spirv_cross::Parser parser(spv);
     parser.parse();
-    auto refl = GetShaderReflection(spv, builder, options.instance_loc);
+    auto refl = GetShaderReflection(spv, arena, options.instance_loc);
 
     std::string metal_entrypoint;
     auto metallib = CompileToMetal(parser.get_parsed_ir(), type, filepath, basename, targets.metal_target, metal_entrypoint, options.dump_msl);
     if (!metal_entrypoint.empty()) {
-      refl.entrypoint = builder.CreateString(metal_entrypoint);
+      refl.entrypoint = arena.keep(std::move(metal_entrypoint));
     }
-    metal_mac = CreateBundleStage(builder, type, refl, metallib);
+    stage(Target::MetalMac) = CreateBundleStage(arena, type, refl, metallib);
   }
 #endif
 
-  regfx::shader::BundleStagesBuilder stages_builder(builder);
-  stages_builder.add_opengl(opengl);
-  stages_builder.add_opengl_es3(opengl_es3);
-  stages_builder.add_d3d12(d3d12);
-  stages_builder.add_metal_mac(metal_mac);
-  stages_builder.add_metal_ios(metal_ios);
-  stages_builder.add_metal_ios_sim(metal_ios_sim);
-  stages_builder.add_vulkan(vulkan);
-  stages_builder.add_webgpu(webgpu);
-  builder.Finish(stages_builder.Finish(), "RGFX");
-  auto bytes_view = builder.GetBufferSpan();
-  std::vector<uint8_t> bytes(bytes_view.begin(), bytes_view.end());
-
-  return bytes;
+  return regfx::shader::writeBundle(bundle);
 }
 
 }

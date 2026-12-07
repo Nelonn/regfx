@@ -151,7 +151,7 @@ target_link_libraries(app PRIVATE regfx::regfx)
 ```
 
 `BUILD_SHARED_LIBS=ON` builds a shared library with hidden visibility: only `REGFX_API`
-symbols are exported. A static regfx needs its dependencies (FlatBuffers, lunasvg, SheenBidi,
+symbols are exported. A static regfx needs its dependencies (lunasvg, SheenBidi,
 FreeType, HarfBuzz) findable by the consumer.
 
 | Option | Default | |

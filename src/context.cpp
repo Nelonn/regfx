@@ -1,6 +1,6 @@
 #include "trace.hpp"
 #include <lunasvg.h>
-#include <shader_bundle_generated.h>
+#include <shader_bundle.hpp>
 #include <atlas.hpp>
 #include <regfx/canvas.hpp>
 #include <regfx/context.hpp>
@@ -485,29 +485,28 @@ static auto getShaderResource(Resources resources, BackendType backend_type, std
   return getResource(resources, res_name);
 }
 
-static auto getBundleStageForBackend(BackendType backend_type, const uint8_t* data) -> const shader::BundleStage* {
-  const auto* stages = flatbuffers::GetRoot<shader::BundleStages>(data);
+static auto getBundleTarget(BackendType backend_type) -> std::optional<shader::Target> {
   switch (backend_type) {
-    case BackendType::OpenGL: return stages->opengl();
-    case BackendType::OpenGLES: return stages->opengl_es3();
-    case BackendType::DirectX12: return stages->d3d12();
-    case BackendType::Metal: return stages->metal_mac();
-    case BackendType::Vulkan: return stages->vulkan();
-    case BackendType::WebGPU: return stages->webgpu();
-    default: return nullptr;
+    case BackendType::OpenGL: return shader::Target::OpenGL;
+    case BackendType::OpenGLES: return shader::Target::OpenGLES3;
+    case BackendType::DirectX12: return shader::Target::D3D12;
+    case BackendType::Metal: return shader::Target::MetalMac;
+    case BackendType::Vulkan: return shader::Target::Vulkan;
+    case BackendType::WebGPU: return shader::Target::WebGPU;
+    default: return std::nullopt;
   }
 }
 
 /// A shader resource and the stage in it that is for the backend of the device.
 struct LoadedStage {
-  std::vector<uint8_t> data; // what `stage` points into
-  const shader::BundleStage* stage = nullptr;
+  std::vector<uint8_t> data; // what `stage` views
+  std::optional<shader::Stage> stage;
 
-  explicit operator bool() const { return stage != nullptr; }
-  auto operator->() const -> const shader::BundleStage* { return stage; }
+  explicit operator bool() const { return stage.has_value(); }
+  auto operator->() const -> const shader::Stage* { return &*stage; }
 
-  auto code() const -> ByteView { return {stage->shader()->data(), stage->shader()->size()}; }
-  auto entrypoint() const -> std::string_view { return {stage->entrypoint()->data(), stage->entrypoint()->size()}; }
+  auto code() const -> ByteView { return {stage->code.data(), stage->code.size()}; }
+  auto entrypoint() const -> std::string_view { return stage->entrypoint; }
 };
 
 /// Empty when the resource is missing or malformed, or has nothing for the backend.
@@ -527,56 +526,52 @@ static auto loadStage(Resources resources, const ErrorCallback& error_callback, 
   LoadedStage loaded;
   loaded.data = getShaderResource(resources, backend_type, res_name);
   if (loaded.data.empty()) return loaded;
-  flatbuffers::Verifier verifier(loaded.data.data(), loaded.data.size());
-  if (!verifier.VerifyBuffer<shader::BundleStages>()) {
-    fail("is not a shader bundle (truncated or corrupt)");
+  std::optional<shader::Bundle> bundle = shader::readBundle(loaded.data);
+  if (!bundle) {
+    fail("is not a shader bundle (truncated, corrupt or of an older rgshader)");
     return loaded;
   }
-  const shader::BundleStage* stage = getBundleStageForBackend(backend_type, loaded.data.data());
-  if (!stage || !stage->shader() || !stage->entrypoint()) {
+  const std::optional<shader::Target> target = getBundleTarget(backend_type);
+  std::optional<shader::Stage>* stage = target ? &shader::stageOf(*bundle, *target) : nullptr;
+  if (!stage || !*stage || (*stage)->code.empty() || (*stage)->entrypoint.empty()) {
     fail("has no shader for the backend of the device");
     return loaded;
   }
-  if (stage->stage() != expected) {
+  if ((*stage)->stage != expected) {
     fail("holds a shader of another stage");
     return loaded;
   }
-  loaded.stage = stage;
+  loaded.stage = std::move(*stage);
   return loaded;
 }
 
 using StageBindings = StaticVector<Binding, 16>;
 
 /// False when the stages have more bindings between them than a layout takes.
-static auto appendStageBindings(StageBindings& bindings, const shader::BundleStage* stage, ShaderVisibility visibility) -> bool {
-  const auto append = [&](const auto* items, BindingType type) {
-    if (!items) return true;
-    for (const auto* item : *items) {
+static auto appendStageBindings(StageBindings& bindings, const shader::Stage& stage, ShaderVisibility visibility) -> bool {
+  const auto append = [&](const std::vector<shader::Resource>& items, BindingType type) {
+    for (const shader::Resource& item : items) {
       if (bindings.size() == bindings.capacity()) return false;
       // (The number indexes the binding tables of the backends, which have 32 slots.)
-      if (item->binding() >= 32) return false;
+      if (item.binding >= 32) return false;
       Binding binding;
-      binding.binding = static_cast<uint8_t>(item->binding());
+      binding.binding = static_cast<uint8_t>(item.binding);
       binding.type = type;
       binding.visibility = visibility;
-      if constexpr (requires { item->size(); }) {
-        binding.size = item->size();
-      }
-      if (const auto* name = item->name()) { // optional in the schema
-        binding.name = {name->data(), name->size()};
-      }
+      binding.size = item.size;
+      binding.name = item.name;
       bindings.emplace_back(binding);
     }
     return true;
   };
-  return append(stage->textures(), BindingType::CombinedImageSampler) &&
-         append(stage->uniforms(), BindingType::UniformBuffer) &&
-         append(stage->storage_buffers(), BindingType::StorageBuffer);
+  return append(stage.textures, BindingType::CombinedImageSampler) &&
+         append(stage.uniforms, BindingType::UniformBuffer) &&
+         append(stage.storage_buffers, BindingType::StorageBuffer);
 }
 
 auto ContextPrivate::createRenderProgram(Resources resources, ErrorCallback error_callback, std::string_view vert_name, std::string_view frag_name, std::string_view label) -> Arc<Program> {
-  const LoadedStage vertex = loadStage(resources, error_callback, device->getBackendType(), vert_name, shader::ShaderStage_Vertex);
-  const LoadedStage fragment = loadStage(resources, error_callback, device->getBackendType(), frag_name, shader::ShaderStage_Fragment);
+  const LoadedStage vertex = loadStage(resources, error_callback, device->getBackendType(), vert_name, shader::ShaderStage::Vertex);
+  const LoadedStage fragment = loadStage(resources, error_callback, device->getBackendType(), frag_name, shader::ShaderStage::Fragment);
   if (!vertex || !fragment) return nullptr;
 
   // In the order of shader::InputFormat.
@@ -585,24 +580,20 @@ auto ContextPrivate::createRenderProgram(Resources resources, ErrorCallback erro
     VertexFormat::Int,   VertexFormat::Int2,   VertexFormat::Int3,   VertexFormat::Int4,
     VertexFormat::UInt,  VertexFormat::UInt2,  VertexFormat::UInt3,  VertexFormat::UInt4,
   };
-  static_assert(std::size(VERTEX_FORMATS) == shader::InputFormat_MAX + 1);
+  static_assert(std::size(VERTEX_FORMATS) == shader::INPUT_FORMAT_COUNT);
 
   StaticVector<VertexAttribute, 16> attributes;
-  if (const auto* attributes_data = vertex->attributes()) {
-    if (attributes_data->size() > attributes.capacity()) return nullptr;
-    for (const shader::VertexInputAttribute* attr : *attributes_data) {
-      if (attr->format() > shader::InputFormat_MAX) return nullptr;
-      // (A location is an attribute index of the backends: Metal has 31 of them.)
-      if (attr->location() >= 31) return nullptr;
-      const VertexBinding binding =
-          attr->binding() == shader::VertexBinding_Instance ? VertexBinding::Instance : VertexBinding::Geometry;
-      attributes.emplace_back(attr->location(), VERTEX_FORMATS[attr->format()], attr->offset(), attr->normalized(), binding);
-    }
+  if (vertex->attributes.size() > attributes.capacity()) return nullptr;
+  for (const shader::VertexAttribute& attr : vertex->attributes) {
+    // (A location is an attribute index of the backends: Metal has 31 of them.)
+    if (attr.location >= 31) return nullptr;
+    const VertexBinding binding = attr.binding == shader::VertexBinding::Instance ? VertexBinding::Instance : VertexBinding::Geometry;
+    attributes.emplace_back(attr.location, VERTEX_FORMATS[static_cast<size_t>(attr.format)], attr.offset, attr.normalized, binding);
   }
 
   StageBindings bindings;
-  if (!appendStageBindings(bindings, vertex.stage, ShaderVisibility::VERTEX) ||
-      !appendStageBindings(bindings, fragment.stage, ShaderVisibility::FRAGMENT)) {
+  if (!appendStageBindings(bindings, *vertex.stage, ShaderVisibility::VERTEX) ||
+      !appendStageBindings(bindings, *fragment.stage, ShaderVisibility::FRAGMENT)) {
     return nullptr;
   }
 
@@ -612,28 +603,28 @@ auto ContextPrivate::createRenderProgram(Resources resources, ErrorCallback erro
   desc.vertex_entrypoint = vertex.entrypoint();
   desc.fragment_entrypoint = fragment.entrypoint();
   desc.label = label;
-  desc.layout.geometry_stride = vertex->geometry_stride();
-  desc.layout.instance_stride = vertex->instance_stride();
+  desc.layout.geometry_stride = vertex->geometry_stride;
+  desc.layout.instance_stride = vertex->instance_stride;
   desc.layout.attributes = attributes;
   desc.layout.bindings = bindings;
   return device->createRenderProgram(desc, error_callback);
 }
 
 auto ContextPrivate::createComputeProgram(Resources resources, ErrorCallback error_callback, std::string_view compute_name, std::string_view label) -> Arc<Program> {
-  const LoadedStage compute = loadStage(resources, error_callback, device->getBackendType(), compute_name, shader::ShaderStage_Compute);
+  const LoadedStage compute = loadStage(resources, error_callback, device->getBackendType(), compute_name, shader::ShaderStage::Compute);
   if (!compute) return nullptr;
 
   StageBindings bindings;
-  if (!appendStageBindings(bindings, compute.stage, ShaderVisibility::COMPUTE)) return nullptr;
+  if (!appendStageBindings(bindings, *compute.stage, ShaderVisibility::COMPUTE)) return nullptr;
 
   ComputeProgramDesc desc;
   desc.compute_code = compute.code();
   desc.compute_entrypoint = compute.entrypoint();
   desc.label = label;
   desc.layout.bindings = bindings;
-  desc.local_size[0] = compute->local_size_x();
-  desc.local_size[1] = compute->local_size_y();
-  desc.local_size[2] = compute->local_size_z();
+  desc.local_size[0] = compute->local_size[0];
+  desc.local_size[1] = compute->local_size[1];
+  desc.local_size[2] = compute->local_size[2];
   return device->createComputeProgram(desc, error_callback);
 }
 

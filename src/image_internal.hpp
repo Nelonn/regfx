@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <regfx/image.hpp>
 #include <mutex>
 #include <vector>
@@ -47,6 +48,9 @@ public:
     Arc<Texture> texture;
     bool uploaded = false;
     bool upload_scheduled = false;
+    /// Set once the texture holds the pixels. From then on `texture` never changes, and
+    /// prepare() - called for every draw of the picture - hands it out without the lock.
+    std::atomic<bool> ready {false};
   };
   std::shared_ptr<Shared> shared;
 

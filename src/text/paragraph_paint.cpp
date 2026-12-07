@@ -42,28 +42,19 @@ void DrawDecorationLine(Canvas& canvas, const Paint& paint, DecorationStyle styl
       }
       break;
     }
-    case DecorationStyle::Wavy: {
-      // Zigzag of rounded segments approximating a sine wave, clipped to [x0, x1] once.
-      const float amplitude = std::max(thickness * 1.25f, 1.0f);
-      const float half_wave = amplitude * 2.0f;
-      const int segments = std::max(1, static_cast<int>(std::min(std::ceil((x1 - x0) / half_wave), static_cast<float>(MOST_MARKS))));
-      const float seg_len = std::sqrt(half_wave * half_wave + 4.0f * amplitude * amplitude);
-      const float angle = std::atan2(2.0f * amplitude, half_wave);
-      const RRect segment {Rect {0.0f, -half, seg_len, half}, Rounding(half)};
-      const uint32_t clip = canvas.save();
-      canvas.clipRect(Rect {x0, y - amplitude * 2.0f - thickness, x1, y + amplitude * 2.0f + thickness});
-      for (int s = 0; s < segments; ++s) {
-        const bool up = (s & 1) == 0;
-        const uint32_t saved = canvas.save();
-        canvas.translate(x0 + static_cast<float>(s) * half_wave, up ? y + amplitude : y - amplitude);
-        canvas.rotate(up ? -angle : angle);
-        canvas.drawRoundedRect(paint, segment);
-        canvas.restore(saved);
-      }
-      canvas.restore(clip);
-      break;
-    }
+    case DecorationStyle::Wavy:
+      break; // a path, see DrawWavyLine
   }
+}
+
+void DrawWavyLine(Canvas& canvas, Paint paint, const DecorationOp& op, Point offset) {
+  paint.style = PaintStyle::Stroke;
+  paint.stroke.width = op.thickness;
+  paint.stroke.join = Join::Round;
+  const uint32_t saved = canvas.save();
+  canvas.translate(op.x0 + offset.x, op.y + offset.y);
+  canvas.drawPath(paint, op.wave);
+  canvas.restore(saved);
 }
 
 /// Glyph ids and positions of a fragment, without invisible glyphs that have no blank stand-in.
@@ -130,6 +121,10 @@ void PaintParagraph(const ParagraphContent& content, const ShapedParagraph& shap
     const TextStyle& style = content.styles[op.style];
     Paint dp;
     dp.color = style.decoration_color ? *style.decoration_color : style.foreground.color;
+    if (style.decoration_style == DecorationStyle::Wavy) {
+      DrawWavyLine(canvas, dp, op, offset);
+      continue;
+    }
     DrawDecorationLine(canvas, dp, style.decoration_style, op.x0 + offset.x, op.x1 + offset.x, op.y + offset.y,
                        op.thickness);
   }

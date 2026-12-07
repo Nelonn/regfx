@@ -49,6 +49,10 @@ regfx_add_test_executable(regfx_path_test unit/path_test.cpp
 regfx_add_test(regfx_path_test unit COMMAND regfx_path_test)
 regfx_add_test(regfx_path_aa_test unit COMMAND regfx_path_test --aa-audit)
 
+# The rgsh format, and every file of prebuilt/ in it.
+regfx_add_test_executable(regfx_shader_bundle_test unit/shader_bundle_test.cpp)
+regfx_add_test(regfx_shader_bundle_test unit COMMAND regfx_shader_bundle_test "${REGFX_PREBUILT_DIR}")
+
 if (REGFX_VIDEO)
     regfx_add_test_executable(regfx_video_math_test unit/video_math_test.cpp
             "${PROJECT_SOURCE_DIR}/src/color_math.cpp"
@@ -123,6 +127,13 @@ if (REGFX_GPU_OPENGL AND UNIX AND NOT APPLE AND NOT EMSCRIPTEN AND NOT ANDROID)
         target_include_directories(regfx_gl_formats PRIVATE "${REGFX_TEST_EGL_INCLUDE_DIR}")
         target_link_libraries(regfx_gl_formats PRIVATE regfx "${REGFX_TEST_EGL_LIBRARY}")
         regfx_add_test(regfx_gl_formats gpu COMMAND regfx_gl_formats)
+
+        # A game inventory (per slot: picture, frame, picture) that should be three draws.
+        regfx_add_test_executable(regfx_inventory_batching gpu/inventory_batching.cpp)
+        target_include_directories(regfx_inventory_batching PRIVATE "${REGFX_TEST_EGL_INCLUDE_DIR}")
+        target_link_libraries(regfx_inventory_batching PRIVATE regfx "${REGFX_TEST_EGL_LIBRARY}")
+        target_compile_definitions(regfx_inventory_batching PRIVATE REGFX_PREBUILT_DIR="${REGFX_PREBUILT_DIR}")
+        regfx_add_test(regfx_inventory_batching gpu COMMAND regfx_inventory_batching)
     endif ()
 endif ()
 

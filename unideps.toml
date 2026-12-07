@@ -2,14 +2,6 @@
 name = "regfx"
 version = "0.0.1"
 
-[dependencies.flatbuffers]
-git = "https://github.com/google/flatbuffers"
-tag = "v25.9.23"
-strategy = "cmake-install"
-import_name = "FlatBuffers"
-shared = false
-cmake_options = { FLATBUFFERS_BUILD_TESTS = "OFF", FLATBUFFERS_BUILD_FLATC = "OFF", FLATBUFFERS_BUILD_FLATHASH = "OFF" }
-
 [dependencies.freetype]
 git = "https://gitlab.freedesktop.org/freetype/freetype.git"
 tag = "VER-2-13-3"

@@ -221,7 +221,7 @@ endif ()
 
 target_link_libraries(regfx PRIVATE SheenBidi::SheenBidi regfx_unibreak)
 
-target_link_libraries(regfx PRIVATE flatbuffers::flatbuffers lunasvg::lunasvg)
+target_link_libraries(regfx PRIVATE lunasvg::lunasvg)
 
 if (REGFX_EXTERNAL_FREETYPE)
     target_link_libraries(regfx PRIVATE external::freetype)

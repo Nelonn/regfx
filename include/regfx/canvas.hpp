@@ -283,6 +283,10 @@ public:
   /// Same as paragraph.paint(*this, offset).
   void drawParagraph(const Paragraph& paragraph, Point offset);
 
+  /// The size, in pixels, of the cells draws are sorted into batches by (32 by default).
+  /// Draws that share no pixel are batched whatever the size; it only bounds the work: a cell
+  /// tells the draws in it apart up to a number of them, and a draw is looked up in every
+  /// cell it touches. Smaller cells suit many small shapes packed tightly.
   void setGridCellSize(uint32_t cell_size);
   auto getGridCellSize() const -> uint32_t;
 };
