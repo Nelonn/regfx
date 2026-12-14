@@ -479,6 +479,7 @@ auto ImagePrivate::buildLevels(uint32_t max_levels) const -> std::vector<ImageLe
 auto ImagePrivate::prepare(ContextPrivate* context, const Arc<Image>& self) -> Arc<Texture> {
   if (shared->ready.load(std::memory_order_acquire)) return shared->texture;
   std::lock_guard lock(shared->mutex);
+  if (shared->lost) return nullptr;
   if (!shared->texture) {
     if (gpu_format == PixelFormat::Unknown) return nullptr;
     TextureDesc desc;
@@ -905,6 +906,19 @@ auto Image::uniqueId() const -> uint32_t { return pimpl->unique_id; }
 auto Image::peekTexture() const -> Arc<Texture> {
   std::lock_guard lock(pimpl->shared->mutex);
   return pimpl->shared->uploaded ? pimpl->shared->texture : nullptr;
+}
+
+auto Image::releaseTexture() -> bool {
+  ImagePrivate::Shared& shared = *pimpl->shared;
+  std::lock_guard lock(shared.mutex);
+  shared.ready.store(false, std::memory_order_release);
+  shared.texture = nullptr;
+  shared.uploaded = false;
+  // An upload scheduled on the context of the old device went with that context.
+  shared.upload_scheduled = false;
+  if (shared.lost) return false;
+  shared.lost = shared.source.empty();
+  return !shared.lost;
 }
 
 auto Image::withOrientation(Orientation orientation) const -> Arc<Image> {

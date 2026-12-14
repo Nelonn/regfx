@@ -26,8 +26,7 @@ option(REGFX_TESTS "Build tests and benchmarks (tests/)" ${PROJECT_IS_TOP_LEVEL}
 option(REGFX_ENABLE_TRACY "Emit Tracy CPU zones (src/trace.hpp); needs the Tracy::TracyClient target or package" OFF)
 option(REGFX_GPU_TRACE "Compile in the GPU trace (Direct3D 12, Vulkan): per-pass GPU times to stderr (logcat on Android) when the REGFX_GPU_TRACE environment variable (Android: the debug.regfx.gpu_trace property) is set" OFF)
 
-option(REGFX_EXTERNAL_FREETYPE "Use external::freetype instead of bundled" OFF)
-option(REGFX_EXTERNAL_HARFBUZZ "Use external::harfbuzz instead of bundled" OFF)
+option(REGFX_PNG "Build FreeType with libpng and zlib: color bitmaps of sbix and CBDT emoji fonts" ON)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -38,8 +37,14 @@ if (PROJECT_IS_TOP_LEVEL)
     set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 endif ()
 
-# Bundled FreeType and HarfBuzz are installed packages (unideps.toml): HarfBuzz links the
-# bundled FreeType, and is built without it when FreeType is external.
+# FreeType and HarfBuzz are installed packages (unideps.toml): HarfBuzz links FreeType.
+# FT_DISABLE_PNG of FreeType is the inverse of REGFX_PNG: with both off FreeType would look
+# for a system libpng on its own.
+if (REGFX_PNG)
+    set(REGFX_FT_DISABLE_PNG OFF)
+else ()
+    set(REGFX_FT_DISABLE_PNG ON)
+endif ()
 include(cmake/unideps.cmake)
 unideps_setup()
 
@@ -224,17 +229,7 @@ target_link_libraries(regfx PRIVATE SheenBidi::SheenBidi regfx_unibreak)
 
 target_link_libraries(regfx PRIVATE lunasvg::lunasvg)
 
-if (REGFX_EXTERNAL_FREETYPE)
-    target_link_libraries(regfx PRIVATE external::freetype)
-else ()
-    target_link_libraries(regfx PRIVATE freetype)
-endif ()
-
-if (REGFX_EXTERNAL_HARFBUZZ)
-    target_link_libraries(regfx PRIVATE external::harfbuzz)
-else ()
-    target_link_libraries(regfx PRIVATE harfbuzz::harfbuzz)
-endif ()
+target_link_libraries(regfx PRIVATE freetype harfbuzz::harfbuzz)
 
 if (REGFX_GPU_TRACE)
     target_compile_definitions(regfx PRIVATE REGFX_ENABLE_GPU_TRACE)

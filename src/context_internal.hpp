@@ -16,8 +16,6 @@ namespace regfx {
 
 class Image;
 
-constexpr uint8_t TRANSIENT_FRAME_SLOTS = 3;
-
 /// One pool of GPU textures for everything that is allocated per frame or per cache entry:
 /// canvas layers, filter intermediates, destination copies and clip masks. Keeping a single
 /// pool means one recycling policy and one memory budget instead of a separate idle list (and

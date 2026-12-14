@@ -109,6 +109,16 @@ public:
   /// GPU texture if already uploaded (or wrapped), otherwise null.
   auto peekTexture() const -> Arc<Texture>;
 
+  /// Lets go of the GPU texture: for a device that was lost (Device::isLost) and is about to be
+  /// made anew, since a texture belongs to the one device it was made on. Call it before that
+  /// device is destroyed, and not while a frame that draws the image is being recorded.
+  ///
+  /// True when the image can still be drawn: it has its CPU pixels (ImageOptions::retain_pixels,
+  /// or it was never uploaded) and uploads them again on the device it is drawn on next. False
+  /// when the pixels lived only on the GPU (dropped after the upload, or a wrapped texture): the
+  /// image draws nothing from then on, and whoever made it has to make it again.
+  auto releaseTexture() -> bool;
+
   /// Returns a copy with a different orientation tag (pixels shared).
   auto withOrientation(Orientation orientation) const -> Arc<Image>;
 

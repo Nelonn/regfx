@@ -9,8 +9,25 @@ strategy = "cmake-install"
 import_name = "freetype"
 shared = false
 patches = ["third_party/freetype.patch"]
-cmake_options = { FT_DISABLE_HARFBUZZ = "ON", FT_DISABLE_ZLIB = "ON", FT_DISABLE_BZIP2 = "ON", FT_DISABLE_PNG = "ON", FT_DISABLE_BROTLI = "ON" }
-enabled_if = "!REGFX_EXTERNAL_FREETYPE"
+dependencies = ["png"]
+cmake_options = { FT_DISABLE_HARFBUZZ = "ON", FT_DISABLE_ZLIB = "ON", FT_DISABLE_BZIP2 = "ON", FT_DISABLE_PNG = "${REGFX_FT_DISABLE_PNG}", FT_REQUIRE_PNG = "${REGFX_PNG}", FT_DISABLE_BROTLI = "ON" }
+
+[dependencies.zlib]
+git = "https://github.com/Nelonn/zlib-ng"
+commit = "788c485d828c017b884946470bff1cc4373cc056"
+strategy = "cmake-install"
+import_name = "ZLIB"
+shared = false
+enabled_if = "REGFX_PNG"
+
+[dependencies.png]
+git = "https://github.com/Nelonn/libpng"
+commit = "ba381df10a8855abcbe875b17e79af11c4b1df84"
+strategy = "cmake-install"
+import_name = "PNG"
+shared = false
+enabled_if = "REGFX_PNG"
+dependencies = ["zlib"]
 
 [dependencies.harfbuzz]
 git = "https://github.com/harfbuzz/harfbuzz"
@@ -21,17 +38,6 @@ shared = false
 patches = ["third_party/harfbuzz.patch"]
 dependencies = ["freetype"]
 cmake_options = { HB_BUILD_SUBSET = "OFF", HB_HAVE_FREETYPE = "ON", HB_HAVE_CORETEXT = "OFF" }
-enabled_if = "!REGFX_EXTERNAL_HARFBUZZ && !REGFX_EXTERNAL_FREETYPE"
-
-[dependencies.harfbuzz-noft]
-git = "https://github.com/harfbuzz/harfbuzz"
-tag = "10.2.0"
-strategy = "cmake-install"
-import_name = "harfbuzz"
-shared = false
-patches = ["third_party/harfbuzz.patch"]
-cmake_options = { HB_BUILD_SUBSET = "OFF", HB_HAVE_FREETYPE = "OFF", HB_HAVE_CORETEXT = "OFF" }
-enabled_if = "!REGFX_EXTERNAL_HARFBUZZ && REGFX_EXTERNAL_FREETYPE"
 
 [dependencies.sheenbidi]
 git = "https://github.com/Tehreer/SheenBidi"

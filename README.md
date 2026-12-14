@@ -160,7 +160,7 @@ FreeType, HarfBuzz) findable by the consumer.
 | `REGFX_IMGUI` | off | the Dear ImGui backend |
 | `REGFX_COMPILER` | off | `rgshader`, the shader compiler (needs DXC) |
 | `REGFX_EXAMPLES`, `REGFX_TESTS`, `REGFX_INSTALL` | on when top-level | example, tests, install rules |
-| `REGFX_EXTERNAL_FREETYPE`, `REGFX_EXTERNAL_HARFBUZZ` | off | use `external::freetype` / `external::harfbuzz` targets you define |
+| `REGFX_PNG` | on | FreeType with libpng and zlib, for the color bitmaps of sbix and CBDT emoji fonts (Apple Color Emoji, Noto Color Emoji) |
 | `REGFX_ENABLE_TRACY` | off | Tracy CPU zones |
 | `REGFX_GPU_TRACE` | off | per-pass GPU times (Direct3D 12, Vulkan), switched on at run time by the `REGFX_GPU_TRACE` environment variable |
 

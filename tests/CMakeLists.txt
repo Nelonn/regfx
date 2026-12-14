@@ -29,16 +29,7 @@ endfunction()
 
 # FreeType and HarfBuzz as regfx links them, for tests that use them directly.
 function(regfx_link_font_libraries name)
-    if (REGFX_EXTERNAL_FREETYPE)
-        target_link_libraries(${name} PRIVATE external::freetype)
-    else ()
-        target_link_libraries(${name} PRIVATE freetype)
-    endif ()
-    if (REGFX_EXTERNAL_HARFBUZZ)
-        target_link_libraries(${name} PRIVATE external::harfbuzz)
-    else ()
-        target_link_libraries(${name} PRIVATE harfbuzz::harfbuzz)
-    endif ()
+    target_link_libraries(${name} PRIVATE freetype harfbuzz::harfbuzz)
 endfunction()
 
 # --- unit: CPU only -------------------------------------------------------------------------
