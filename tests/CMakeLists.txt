@@ -61,6 +61,11 @@ regfx_add_test(regfx_path_test unit COMMAND regfx_path_test)
 regfx_add_test(regfx_path_aa_test unit COMMAND regfx_path_test --aa-audit)
 
 # The rgsh format, and every file of prebuilt/ in it.
+# Transfer functions and the headroom tone map of regfx/color_space.hpp.
+regfx_add_test_executable(regfx_color_space_test unit/color_space_test.cpp)
+target_link_libraries(regfx_color_space_test PRIVATE regfx)
+regfx_add_test(regfx_color_space_test unit COMMAND regfx_color_space_test)
+
 regfx_add_test_executable(regfx_shader_bundle_test unit/shader_bundle_test.cpp)
 regfx_add_test(regfx_shader_bundle_test unit COMMAND regfx_shader_bundle_test "${REGFX_PREBUILT_DIR}")
 
@@ -110,6 +115,11 @@ if (REGFX_GPU_D3D12)
     regfx_add_test(regfx_effects_gm gpu COMMAND regfx_effects_gm "${CMAKE_BINARY_DIR}/effects_gm")
     # SVG drawn as paths (SvgRendering::Paths) against the lunasvg raster of the same documents.
     regfx_add_test(regfx_svg_paths gpu COMMAND regfx_effects_gm --scene svg_paths "${CMAKE_BINARY_DIR}/svg_paths")
+
+    # Fence::wait and Queue::waitIdle: several threads on one fence, waits after one that timed out.
+    regfx_add_test_executable(regfx_d3d12_fence gpu/d3d12_fence.cpp)
+    target_link_libraries(regfx_d3d12_fence PRIVATE regfx d3d12 dxgi)
+    regfx_add_test(regfx_d3d12_fence gpu COMMAND regfx_d3d12_fence)
 endif ()
 
 if (REGFX_GPU_VULKAN AND REGFX_GPU_D3D12 AND WIN32)
@@ -161,6 +171,13 @@ if (REGFX_GPU_OPENGL AND UNIX AND NOT APPLE AND NOT EMSCRIPTEN AND NOT ANDROID)
         target_compile_definitions(regfx_colr_text PRIVATE REGFX_PREBUILT_DIR="${REGFX_PREBUILT_DIR}")
         regfx_add_test(regfx_colr_text gpu COMMAND regfx_colr_text "${REGFX_TESTS_DIR}/assets")
 
+        # HDR output: the scRGB gain, the PQ encode and pictures fitted into a headroom.
+        regfx_add_test_executable(regfx_hdr_output gpu/hdr_output.cpp)
+        target_include_directories(regfx_hdr_output PRIVATE "${REGFX_TEST_EGL_INCLUDE_DIR}")
+        target_link_libraries(regfx_hdr_output PRIVATE regfx "${REGFX_TEST_EGL_LIBRARY}")
+        target_compile_definitions(regfx_hdr_output PRIVATE REGFX_PREBUILT_DIR="${REGFX_PREBUILT_DIR}")
+        regfx_add_test(regfx_hdr_output gpu COMMAND regfx_hdr_output)
+
         # The gamut mapping of the video renderer: BT.2020 patches to an sRGB target.
         if (REGFX_VIDEO)
             regfx_add_test_executable(regfx_video_gamut gpu/video_gamut.cpp)
@@ -173,7 +190,7 @@ if (REGFX_GPU_OPENGL AND UNIX AND NOT APPLE AND NOT EMSCRIPTEN AND NOT ANDROID)
         # ImageFilter::Runtime with fragment stages of the test, compiled here with rgshader.
         if (REGFX_COMPILER AND NOT CMAKE_CROSSCOMPILING AND "gl" IN_LIST REGFX_SHADER_TARGETS AND "gles" IN_LIST REGFX_SHADER_TARGETS)
             set(_regfx_runtime_filter_shaders)
-            foreach (_shader IN ITEMS runtime_tint runtime_shift runtime_fill runtime_mask runtime_bad)
+            foreach (_shader IN ITEMS runtime_tint runtime_shift runtime_fill runtime_mask runtime_data runtime_bad)
                 regfx_compile_prebuilt_shader(_regfx_runtime_filter_shaders "${CMAKE_BINARY_DIR}/test_shaders"
                         "${CMAKE_CURRENT_SOURCE_DIR}/gpu/shaders/${_shader}.frag.hlsl" COMPILE_FLAGS -I "${PROJECT_SOURCE_DIR}/include")
             endforeach ()

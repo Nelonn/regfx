@@ -230,6 +230,15 @@ public:
   /// Number of saves (including layers) on the stack.
   auto getSaveCount() const -> uint32_t;
 
+  /// Pictures drawn from here until the matching restore() show at most `headroom` multiples of
+  /// SDR white: brighter ones are tone mapped into it (ToneMapHeadroom), on top of the surface's
+  /// own limit (SurfaceProps::hdr_headroom). Only ever narrows, like a clip; 1 keeps a part of
+  /// the interface at SDR, whatever the display can do. Other draws are colors at most SDR white
+  /// and are not affected.
+  void limitHeadroom(float headroom);
+  /// The headroom pictures are fitted into where the canvas draws now; 0 for no limit.
+  auto getHeadroomLimit() const -> float;
+
   auto getTransform() const -> Matrix2D;
 
   void translate(float dx, float dy);

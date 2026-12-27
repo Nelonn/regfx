@@ -928,6 +928,12 @@ auto Image::withOrientation(Orientation orientation) const -> Arc<Image> {
   return std::make_shared<Image>(p);
 }
 
+auto Image::withHeadroom(float headroom) const -> Arc<Image> {
+  auto* p = new ImagePrivate(*pimpl);
+  p->info.headroom = std::isfinite(headroom) ? std::max(headroom, 0.0f) : 0.0f;
+  return std::make_shared<Image>(p);
+}
+
 // ---------------------------------------------------------------------------------------------
 // EXIF
 // ---------------------------------------------------------------------------------------------

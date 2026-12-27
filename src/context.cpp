@@ -714,6 +714,7 @@ auto ContextPrivate::createObjects(Resources resources, ErrorCallback error_call
   sdf_border = createRenderProgram(resources, error_callback, "sdf_border.vert.rgsh", "sdf_border.frag.rgsh", "sdf_border");
   sdf_texture = createRenderProgram(resources, error_callback, "sdf_texture.vert.rgsh", "sdf_texture.frag.rgsh", "sdf_texture");
   image = createRenderProgram(resources, error_callback, "image.vert.rgsh", "image.frag.rgsh", "image");
+  image_plain = createRenderProgram(resources, error_callback, "image.vert.rgsh", "image_plain.frag.rgsh", "image_plain");
   shadow = createRenderProgram(resources, error_callback, "shadow.vert.rgsh", "shadow.frag.rgsh", "shadow");
   fx_blur = createRenderProgram(resources, error_callback, "fx.vert.rgsh", "fx_blur.frag.rgsh", "fx_blur");
   fx_morph = createRenderProgram(resources, error_callback, "fx.vert.rgsh", "fx_morph.frag.rgsh", "fx_morph");

@@ -36,11 +36,17 @@ struct REGFX_API ImageInfo {
   ColorType color_type = ColorType::RGBA8888;
   AlphaType alpha_type = AlphaType::Unpremul;
   ColorSpace color_space = ColorSpace::SRGB();
+  /// The brightest the pixels go, as a multiple of SDR white: an HDR picture's mastering peak
+  /// over SDR white, or what it was already fitted to. 0: what the color space and type allow --
+  /// SDR white for an SDR unorm image, the curve's own peak for PQ and HLG, and no known peak
+  /// for a float one. A canvas with a headroom to fit pictures into (SurfaceProps::hdr_headroom,
+  /// Canvas::limitHeadroom) leaves a picture alone that is known to fit.
+  float headroom = 0.0f;
 
   // NOLINTNEXTLINE(readability-identifier-naming)
   static auto Make(uint32_t w, uint32_t h, ColorType ct, AlphaType at = AlphaType::Unpremul,
                    ColorSpace cs = ColorSpace::SRGB()) -> ImageInfo {
-    return {w, h, ct, at, cs};
+    return {w, h, ct, at, cs, 0.0f};
   }
 
   auto minRowBytes() const -> size_t { return static_cast<size_t>(width) * bytesPerPixel(color_type); }
@@ -121,6 +127,9 @@ public:
 
   /// Returns a copy with a different orientation tag (pixels shared).
   auto withOrientation(Orientation orientation) const -> Arc<Image>;
+  /// Returns a copy that says its pixels reach `headroom` multiples of SDR white (ImageInfo::
+  /// headroom; pixels shared).
+  auto withHeadroom(float headroom) const -> Arc<Image>;
 
   auto getPrivate() const -> ImagePrivate* { return pimpl; }
 };

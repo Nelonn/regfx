@@ -416,6 +416,13 @@ public:
     const std::lock_guard lock(state->mutex);
     return state->completed;
   }
+
+  auto isPending() -> bool final {
+    const std::shared_ptr<MetalFenceState> current = state;
+    if (!current) return false;
+    const std::lock_guard lock(current->mutex);
+    return !current->completed;
+  }
 };
 
 class MetalRenderPassEncoder;

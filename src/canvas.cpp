@@ -605,14 +605,31 @@ struct ImageContents {
   image::VertexUBO vertex_ubo = {};
   ImageUniforms fragment_ubo;
 
+  /// Whether the draw is one sample a pixel and nothing more: what image_plain.frag.hlsl draws.
+  auto isPlain(std::span<const Instance> instances) const -> bool {
+    if ((fragment_ubo.u_flags & ~(IMG_CLAMP | IMG_OPAQUE)) != 0 || fragment_ubo.u_ditherScale != 0.0f) return false;
+    for (const int32_t type : fragment_ubo.color->u_cf.types) {
+      if (type != CF_NONE) return false;
+    }
+    // A negative radius: whole pixels, no edge to evaluate (image::Instance::a_clip).
+    return std::all_of(instances.begin(), instances.end(), [](const Instance& instance) { return instance.a_rounding.x < 0.0f; });
+  }
+
   void render(ContextPrivate* context, PassBinder& render_pass, const vec4& rt_matrix, const ColorAttachmentDesc& color_desc, UniformWriter& uniforms, TransientBuffer& vertex_buffer, std::span<const Instance> instances, const BufferView& uploaded) const {
+    const bool plain = context->getProgramImagePlain() && isPlain(instances);
     render_pass.setPipeline(context->getPipelineCache().getPipeline(RenderPipelineDesc {
-        .program = context->getProgramImage(),
+        .program = plain ? context->getProgramImagePlain() : context->getProgramImage(),
         .color_desc = color_desc,
         .primitive_mode = PrimitiveMode::Triangle,
     }));
     render_pass.bindTexture(image::s_texture, s_texture);
     render_pass.bindSampler(image::s_texture, s_sampler ? s_sampler : context->getSampler(FilterMode::Linear));
+    if (plain) {
+      render_pass.bindUniform(image::Vertex_UBO, uniforms.vertex(withRt(vertex_ubo, rt_matrix)));
+      render_pass.bindUniform(image::Fragment_UBO, uniforms.fragment(fragment_ubo.whole()));
+      drawInstances(render_pass, vertex_buffer, instances, uploaded);
+      return;
+    }
     render_pass.bindTexture(image::s_mask, s_mask ? s_mask : context->getDummyTexture(), context->getSampler(FilterMode::Linear));
     render_pass.bindTexture(image::s_dst, s_dst ? s_dst : context->getDummyTexture());
     render_pass.bindSampler(image::s_dst, context->getSampler(FilterMode::Nearest));
@@ -1186,6 +1203,9 @@ struct CanvasState {
   // No clip: more than any surface (a scissor has 16 bits). computeClipBounds() cuts it to the
   // surface and the layer.
   Rect clip_rect {0.0f, 0.0f, 65536.0f, 65536.0f};
+  // What Canvas::limitHeadroom narrowed pictures to, as a multiple of SDR white; 0 for no limit
+  // beyond the surface's own (SurfaceProps::hdr_headroom).
+  float headroom_limit = 0.0f;
 };
 
 /// Copies a region of the owning layer into `dst` before the segment's pass (dst reads).
@@ -3179,11 +3199,14 @@ public:
   /// The third pass of buildBatches: lays the batches out in batch_instances and writes the
   /// instances of the commands into them.
   void writeInstances(std::span<DrawCommand* const> commands) {
-    // Every batch starts on a 16 byte boundary of the buffer (and so of the upload).
+    // Batches lie back to back, on 4 byte boundaries (what a vertex buffer offset needs on
+    // every backend; every instance is a multiple of 4 bytes): the batches of one type that
+    // follow each other are then whole instances apart, and a backend that draws them with a
+    // first instance (Vulkan) does not bind the buffer again for each of them.
     uint32_t total = 0;
     for (CommandBatch& batch : batches) {
       batch.data_first = total;
-      total += (batch.data_bytes + 15u) & ~15u;
+      total += (batch.data_bytes + 3u) & ~3u;
     }
     batch_instances.resize(total);
     for (size_t i = 0; i < commands.size(); i++) {
@@ -4122,8 +4145,12 @@ public:
       }
       return;
     }
-    const BoundingBox bounds {{std::max(std::floor(dev[0]), static_cast<float>(cl)), std::max(std::floor(dev[1]), static_cast<float>(ct))},
-                              {std::min(std::ceil(dev[2]), static_cast<float>(cr)), std::min(std::ceil(dev[3]), static_cast<float>(cb))}};
+    // What the path can change, not cut to the clip. The clip only drops tiles that lie wholly
+    // outside it: a tile across its edge is drawn whole, and only the scissor stops it there.
+    // Bounds cut to the clip told the batcher the draw lay inside its scissor, and a batch drew
+    // it under a wider one (canShareScissor) -- past the clip, onto pixels a partial redraw had
+    // not cleared, where antialiased edges and translucent fills built up frame after frame.
+    const BoundingBox bounds {{std::floor(dev[0]), std::floor(dev[1])}, {std::ceil(dev[2]), std::ceil(dev[3])}};
 
     // Runs of plain solid paths (icons, glyph outlines, illustrations) extend the previous
     // command instead of recording a new one: the per-draw cost is then one list entry.
@@ -4448,13 +4475,45 @@ public:
   std::optional<ColorSpace> xform_src;
   ColorXformGpu xform_gpu;
 
-  auto makeColorXform(const ColorSpace& src, ColorXformGpu& out) -> bool {
-    if (src == working_space) return false;
+  /// The headroom pictures are fitted into where they are drawn now: the surface's, narrowed by
+  /// limitHeadroom(). 0 for none.
+  auto targetHeadroom() const -> float {
+    const float surface_limit = props.hdr_headroom;
+    const float state_limit = current_state.headroom_limit;
+    if (!(surface_limit > 0.0f)) return state_limit;
+    if (!(state_limit > 0.0f)) return surface_limit;
+    return std::min(surface_limit, state_limit);
+  }
+
+  /// How bright a picture can be, as a multiple of SDR white: what it says, else what its
+  /// curve and its texels allow (see ImageInfo::headroom). 0 for no known peak.
+  auto contentHeadroom(const ImagePrivate& image) const -> float {
+    if (image.info.headroom > 0.0f) return image.info.headroom;
+    const TransferFunction& tf = image.info.color_space.transfer;
+    // As the image program decodes them: PQ with 1.0 at the surface's SDR white, HLG with 1.0
+    // at its reference white.
+    if (tf.kind == TransferFunction::Kind::PQ) return 10000.0f / std::max(props.sdr_white_nits, 1.0f);
+    if (tf.kind == TransferFunction::Kind::HLG) return tf.toLinear(1.0f);
+    const ColorType type = image.info.color_type;
+    if (type == ColorType::RGBA_F16 || type == ColorType::RGBA_F32) return 0.0f;
+    const PixelFormat format = image.gpu_format;
+    if (format == PixelFormat::R16G16B16A16Float || format == PixelFormat::R32G32B32A32Float) return 0.0f;
+    return 1.0f;
+  }
+
+  auto makeColorXform(const ColorSpace& src, float content_headroom, ColorXformGpu& out) -> bool {
+    const float target = targetHeadroom();
+    const bool fit = NeedsHeadroomToneMap(content_headroom, target);
+    if (src == working_space && !fit) return false;
     if (!xform_src || *xform_src != src) {
       fx::xformToGpu(src, working_space, props.sdr_white_nits, 1.0f, xform_gpu);
       xform_src = src;
     }
     out = xform_gpu;
+    // The headroom rides in the gamut rows' spare w (image.frag.hlsl): not part of the cached
+    // transform, since the limit changes with the state and the peak with the picture.
+    out.gamut[1].w = fit ? content_headroom : 0.0f;
+    out.gamut[2].w = fit ? target : 0.0f;
     return true;
   }
 
@@ -4773,6 +4832,13 @@ public:
     }
     // The reduction filter picks its mip level itself and has to know where the chain ends.
     d.ubo.u_cubic.z = static_cast<float>(std::max(d.texture->getDesc().mip_levels, 1u) - 1);
+    // And how bright a filtered texel may come out: a float texture holds light above SDR white,
+    // which the overshoot clamp of the cubic and reducing filters must not cut back to 1.
+    {
+      const PixelFormat texel_format = d.texture->getDesc().pixel_format;
+      const bool extended = texel_format == PixelFormat::R16G16B16A16Float || texel_format == PixelFormat::R32G32B32A32Float;
+      d.ubo.u_cubic.w = extended ? 65504.0f : 0.0f;
+    }
     d.sampler = samplerFor(filter, mip, local ? wrapFor(tile_x) : WrapMode::ClampToEdge, local ? wrapFor(tile_y) : WrapMode::ClampToEdge);
 
     // Color
@@ -4787,7 +4853,7 @@ public:
       if (ip->opaque && !ip->gray) {
         d.ubo.u_flags |= IMG_OPAQUE;
       }
-      if (makeColorXform(ip->info.color_space, d.ubo.u_xform)) {
+      if (makeColorXform(ip->info.color_space, contentHeadroom(*ip), d.ubo.u_xform)) {
         d.ubo.u_flags |= IMG_XFORM;
       }
       if (paint.color_filter) {
@@ -4981,6 +5047,9 @@ public:
     Layer* L = newLayer();
     L->parent = parent;
     L->format = format == PixelFormat::Unknown ? layer_format : format;
+
+    fx::prepareFilterImages(context, rec.image_filter.get());
+    fx::prepareFilterImages(context, rec.backdrop.get());
 
     const Matrix2D& ctm = current_state.matrix;
     fx::FRect clip = toFRect(getClipBounds());
@@ -5748,6 +5817,16 @@ auto Canvas::saveLayerAlpha(std::optional<Rect> bounds, float alpha) -> uint32_t
   rec.bounds = bounds;
   rec.alpha = alpha;
   return saveLayer(rec);
+}
+
+void Canvas::limitHeadroom(float headroom) {
+  if (!std::isfinite(headroom) || headroom <= 0.0f) return;
+  float& limit = pimpl->current_state.headroom_limit;
+  limit = limit > 0.0f ? std::min(limit, headroom) : headroom;
+}
+
+auto Canvas::getHeadroomLimit() const -> float {
+  return pimpl->targetHeadroom();
 }
 
 auto Canvas::getSaveCount() const -> uint32_t {
