@@ -178,6 +178,13 @@ if (REGFX_GPU_OPENGL AND UNIX AND NOT APPLE AND NOT EMSCRIPTEN AND NOT ANDROID)
         target_compile_definitions(regfx_hdr_output PRIVATE REGFX_PREBUILT_DIR="${REGFX_PREBUILT_DIR}")
         regfx_add_test(regfx_hdr_output gpu COMMAND regfx_hdr_output)
 
+        # Blend modes that replace the destination, and layers, over a wrapped framebuffer.
+        regfx_add_test_executable(regfx_wrapped_surface gpu/wrapped_surface.cpp)
+        target_include_directories(regfx_wrapped_surface PRIVATE "${REGFX_TEST_EGL_INCLUDE_DIR}")
+        target_link_libraries(regfx_wrapped_surface PRIVATE regfx "${REGFX_TEST_EGL_LIBRARY}")
+        target_compile_definitions(regfx_wrapped_surface PRIVATE REGFX_PREBUILT_DIR="${REGFX_PREBUILT_DIR}")
+        regfx_add_test(regfx_wrapped_surface gpu COMMAND regfx_wrapped_surface)
+
         # The gamut mapping of the video renderer: BT.2020 patches to an sRGB target.
         if (REGFX_VIDEO)
             regfx_add_test_executable(regfx_video_gamut gpu/video_gamut.cpp)

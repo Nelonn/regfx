@@ -137,6 +137,9 @@ struct REGFX_API SurfaceProps {
   ColorSpace color_space = ColorSpace::SRGB();
   /// Luminance of SDR reference white for HDR outputs (PQ, HLG, scRGB). 203 nits per ITU-R BT.2408.
   float sdr_white_nits = 203.0f;
+  /// Linear float surfaces: nits of 1.0. 80 is scRGB, what a display is sent; a texture that is
+  /// read back with 1.0 at SDR white (an intermediate, not an output) sets `sdr_white_nits`.
+  float linear_white_nits = 80.0f;
   /// HLG nominal peak luminance (system gamma is derived from it).
   float hlg_peak_nits = 1000.0f;
   /// Ordered dithering of gradients and of the output transform; amplitude follows the

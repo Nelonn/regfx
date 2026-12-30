@@ -164,6 +164,10 @@ struct REGFX_API LayerRec {
   /// Edge handling of the backdrop at the layer bounds. Mirror (the CSS backdrop-filter edge
   /// mode) keeps edges free of the streaks Clamp produces when a line crosses the boundary.
   TileMode backdrop_tile = TileMode::Mirror;
+  /// The backdrop reads what is under the layer held to SDR white (1.0). For glass with an
+  /// interface on it over HDR pictures: highlights many times as bright as white stay brighter
+  /// than white through any tint, and what is drawn on the glass in white is lost on them.
+  bool backdrop_sdr = false;
   /// Start with a copy of what is underneath (no filter) instead of transparent.
   bool init_with_previous = false;
 };
@@ -205,7 +209,9 @@ public:
   void setContext(Context* context);
   auto getContext() const -> Context*;
 
-  /// Clears all canvas commands
+  /// Clears all canvas commands. Drawing goes over what the surface holds until it is cleared. On a
+  /// surface that is encoded at the end (PQ, HLG, scRGB with SDR white off 1.0) that is what this
+  /// canvas drew on it, for as long as it is given the same one, and not what others put there.
   void setSurface(Arc<Texture> surface, const SurfaceProps& props = {});
   auto getSurface() const -> Arc<Texture>;
   auto getSurfaceProps() const -> const SurfaceProps&;
